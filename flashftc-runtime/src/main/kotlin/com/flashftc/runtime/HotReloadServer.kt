@@ -9,13 +9,17 @@ import com.qualcomm.robotcore.util.RobotLog
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.ByteArrayOutputStream
+import java.io.EOFException
 import java.io.InputStream
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketException
+import java.net.SocketTimeoutException
 import java.nio.charset.StandardCharsets
+import java.util.Collections
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
@@ -42,12 +46,20 @@ internal interface HotReloadRequestHandler {
  * USB ADB and Wi-Fi ADB via `adbd` tunneling) can push hot-loaded bytecode, while exposing zero
  * unauthenticated network surface on the robot's Wi-Fi access point.
  *
- * Supports both raw uncompressed and `Content-Encoding: gzip` framed `POST /flash/deploy` payloads
- * (`[4-byte BE manifestLen][manifestJson UTF-8][dexBytes]`) via zero-copy streaming reads.
+ * Supports:
+ * - Persistent HTTP/1.1 `Connection: keep-alive` request loops (default for HTTP/1.1 unless client
+ *   requests `Connection: close`), with clean idle timeout (60s default) and exact `Content-Length`
+ *   framing on every response so `flashd` and `FlashTransportClient` reuse ONE open ADB TCP tunnel
+ *   with 0 ms handshake overhead.
+ * - Full backward compatibility with `Connection: close` and HTTP/1.0 clients.
+ * - Both raw uncompressed and `Content-Encoding: gzip` framed `POST /flash/deploy` payloads
+ *   (`[4-byte BE manifestLen][manifestJson UTF-8][dexBytes]`) via zero-copy streaming reads.
  */
 internal class HotReloadServer(
     private val port: Int = FlashConstants.DEFAULT_SERVER_PORT,
     private val handler: HotReloadRequestHandler,
+    private val idleTimeoutMs: Int = DEFAULT_IDLE_TIMEOUT_MS,
+    private val requestTimeoutMs: Int = DEFAULT_REQUEST_TIMEOUT_MS,
     private val logInfo: (String) -> Unit = { msg -> RobotLog.ii(TAG, "%s", msg) },
     private val logWarn: (String, Throwable?) -> Unit = { msg, err ->
         if (err != null) RobotLog.ww(TAG, err, "%s", msg) else RobotLog.ww(TAG, "%s", msg)
@@ -57,6 +69,8 @@ internal class HotReloadServer(
     },
 ) {
     private val running = AtomicBoolean(false)
+    private val activeClients: MutableSet<Socket> =
+        Collections.newSetFromMap(ConcurrentHashMap<Socket, Boolean>())
 
     @Volatile
     private var serverSocket: ServerSocket? = null
@@ -100,6 +114,11 @@ internal class HotReloadServer(
         if (!running.compareAndSet(true, false)) return
         runCatching { serverSocket?.close() }
         serverSocket = null
+        // Close any parked Keep-Alive client sockets immediately so worker threads exit promptly
+        for (client in activeClients) {
+            runCatching { client.close() }
+        }
+        activeClients.clear()
         workers?.shutdownNow()
         workers = null
         logInfo("FlashFTC HotReloadServer stopped")
@@ -121,9 +140,9 @@ internal class HotReloadServer(
     }
 
     private fun handleClient(socket: Socket) {
-        socket.use { client ->
-            try {
-                client.soTimeout = 30_000
+        activeClients.add(socket)
+        try {
+            socket.use { client ->
                 client.tcpNoDelay = true
                 runCatching { client.receiveBufferSize = 262_144 }
                 runCatching { client.sendBufferSize = 65_536 }
@@ -131,81 +150,206 @@ internal class HotReloadServer(
                 val input = BufferedInputStream(client.getInputStream(), 65_536)
                 val output = BufferedOutputStream(client.getOutputStream(), 16_384)
                 val lineBuf = LineBuffer()
+                var requestCount = 0
+                var emptyLineSkips = 0
 
-                val requestLine = lineBuf.readLine(input) ?: return
-                val parts = requestLine.split(' ')
-                if (parts.size < 2) {
-                    writeJson(output, 400, """{"error":"Bad request line"}""")
-                    return
-                }
-                val method = parts[0].uppercase()
-                val rawTarget = parts[1]
-                val qIdx = rawTarget.indexOf('?')
-                val path = if (qIdx >= 0) rawTarget.substring(0, qIdx) else rawTarget
-                val query = if (qIdx >= 0) parseQuery(rawTarget.substring(qIdx + 1)) else emptyMap()
+                try {
+                    while (running.get() && !client.isClosed) {
+                        client.soTimeout = if (requestCount == 0) requestTimeoutMs else idleTimeoutMs
+                        val requestLine = try {
+                            lineBuf.readLine(input)
+                        } catch (_: SocketTimeoutException) {
+                            // Clean idle timeout on persistent connection (or unused socket)
+                            return
+                        } catch (_: SocketException) {
+                            // Client closed keep-alive socket cleanly between requests
+                            return
+                        } catch (_: EOFException) {
+                            return
+                        } ?: return
 
-                var contentLength = -1
-                var contentEncoding: String? = null
-                while (true) {
-                    val header = lineBuf.readLine(input) ?: break
-                    if (header.isEmpty()) break
-                    val colon = header.indexOf(':')
-                    if (colon > 0) {
-                        val key = header.substring(0, colon).trim().lowercase()
-                        val value = header.substring(colon + 1).trim()
-                        when (key) {
-                            "content-length" -> contentLength = value.toIntOrNull() ?: -1
-                            "content-encoding" -> contentEncoding = value
+                        if (requestLine.isEmpty()) {
+                            emptyLineSkips++
+                            if (emptyLineSkips > MAX_EMPTY_PREAMBLE_LINES) return
+                            continue
                         }
-                    }
-                }
+                        emptyLineSkips = 0
+                        requestCount++
+                        client.soTimeout = requestTimeoutMs
 
-                when {
-                    method == "GET" && path == "/flash/ping" -> {
-                        writeJson(output, 200, """{"ok":true,"protocolVersion":${FlashConstants.PROTOCOL_VERSION}}""")
+                        val parts = requestLine.split(' ')
+                        if (parts.size < 2) {
+                            writeJson(output, 400, """{"error":"Bad request line"}""", keepAlive = false)
+                            return
+                        }
+                        val method = parts[0].uppercase()
+                        val rawTarget = parts[1]
+                        val httpVersion = if (parts.size >= 3) parts[2].uppercase() else "HTTP/1.0"
+                        val qIdx = rawTarget.indexOf('?')
+                        val path = if (qIdx >= 0) rawTarget.substring(0, qIdx) else rawTarget
+                        val query = if (qIdx >= 0) parseQuery(rawTarget.substring(qIdx + 1)) else emptyMap()
+
+                        var contentLength = -1
+                        var invalidContentLength = false
+                        var contentEncoding: String? = null
+                        var unsupportedTransferEncoding = false
+                        var connectionClose = false
+                        var connectionKeepAlive = false
+                        var headersComplete = false
+
+                        while (true) {
+                            val header = lineBuf.readLine(input) ?: break
+                            if (header.isEmpty()) {
+                                headersComplete = true
+                                break
+                            }
+                            val colon = header.indexOf(':')
+                            if (colon > 0) {
+                                val key = header.substring(0, colon).trim().lowercase()
+                                val value = header.substring(colon + 1).trim()
+                                when (key) {
+                                    "content-length" -> {
+                                        val parsedLen = value.toIntOrNull()
+                                        if (parsedLen == null || parsedLen < 0 ||
+                                            (contentLength >= 0 && contentLength != parsedLen)
+                                        ) {
+                                            invalidContentLength = true
+                                        } else {
+                                            contentLength = parsedLen
+                                        }
+                                    }
+                                    "content-encoding" -> contentEncoding = value
+                                    "transfer-encoding" -> {
+                                        if (!value.equals("identity", ignoreCase = true)) {
+                                            unsupportedTransferEncoding = true
+                                        }
+                                    }
+                                    "connection" -> {
+                                        for (token in value.split(',')) {
+                                            when (token.trim().lowercase()) {
+                                                "close" -> connectionClose = true
+                                                "keep-alive" -> connectionKeepAlive = true
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if (!headersComplete) {
+                            return
+                        }
+
+                        val isHttp10 = httpVersion == "HTTP/1.0"
+                        val keepAliveRequested = when {
+                            connectionClose -> false
+                            connectionKeepAlive -> true
+                            else -> !isHttp10
+                        }
+                        var keepAlive = keepAliveRequested && running.get() &&
+                            !invalidContentLength && !unsupportedTransferEncoding
+
+                        if (unsupportedTransferEncoding) {
+                            writeJson(
+                                output,
+                                400,
+                                """{"error":"Unsupported Transfer-Encoding"}""",
+                                keepAlive = false,
+                            )
+                            return
+                        }
+                        if (invalidContentLength) {
+                            writeJson(
+                                output,
+                                400,
+                                """{"error":"Invalid Content-Length header"}""",
+                                keepAlive = false,
+                            )
+                            return
+                        }
+
+                        when {
+                            method == "GET" && path == "/flash/ping" -> {
+                                keepAlive = keepAlive && drainSmallBodyIfPresent(input, contentLength)
+                                writeJson(
+                                    output,
+                                    200,
+                                    """{"ok":true,"protocolVersion":${FlashConstants.PROTOCOL_VERSION}}""",
+                                    keepAlive = keepAlive,
+                                )
+                            }
+                            method == "GET" && path == "/flash/status" -> {
+                                keepAlive = keepAlive && drainSmallBodyIfPresent(input, contentLength)
+                                writeJson(output, 200, handler.getStatus().toJson(), keepAlive = keepAlive)
+                            }
+                            method == "POST" && path == "/flash/deploy" -> {
+                                val outcome = handleDeployRequest(
+                                    input = input,
+                                    contentLength = contentLength,
+                                    contentEncoding = contentEncoding,
+                                    forceStop = query["forceStop"].equals("true", ignoreCase = true),
+                                    forceReload = query["force"].equals("true", ignoreCase = true),
+                                )
+                                keepAlive = keepAlive && outcome.streamCleanForKeepAlive
+                                val code = if (outcome.result.status == DeployStatus.ERROR) 500 else 200
+                                writeJson(output, code, outcome.result.toJson(), keepAlive = keepAlive)
+                            }
+                            method == "POST" && path == "/flash/clear" -> {
+                                keepAlive = keepAlive && drainSmallBodyIfPresent(input, contentLength)
+                                val result = handler.clearHotLoad()
+                                val code = if (result.status == DeployStatus.ERROR) 500 else 200
+                                writeJson(output, code, result.toJson(), keepAlive = keepAlive)
+                            }
+                            method == "GET" && path == "/flash/inspect" -> {
+                                keepAlive = keepAlive && drainSmallBodyIfPresent(input, contentLength)
+                                val opModeName = query["opMode"]?.let { java.net.URLDecoder.decode(it, "UTF-8") }
+                                val json = handler.inspectRegisteredOpModeJson(opModeName)
+                                writeJson(output, 200, json, keepAlive = keepAlive)
+                            }
+                            else -> {
+                                keepAlive = keepAlive && drainSmallBodyIfPresent(input, contentLength)
+                                writeJson(output, 404, """{"error":"Not found: $method $path"}""", keepAlive = keepAlive)
+                            }
+                        }
+
+                        if (!keepAlive) return
                     }
-                    method == "GET" && path == "/flash/status" -> {
-                        writeJson(output, 200, handler.getStatus().toJson())
+                } catch (t: Throwable) {
+                    if (running.get()) {
+                        logWarn("Error handling FlashFTC HTTP request", t)
                     }
-                    method == "POST" && path == "/flash/deploy" -> {
-                        val result = handleDeployRequest(
-                            input = input,
-                            contentLength = contentLength,
-                            contentEncoding = contentEncoding,
-                            forceStop = query["forceStop"].equals("true", ignoreCase = true),
-                            forceReload = query["force"].equals("true", ignoreCase = true),
+                    runCatching {
+                        val err = DeployResult(
+                            status = DeployStatus.ERROR,
+                            message = t.message ?: t.javaClass.simpleName,
+                            errorDetails = t.stackTraceToString(),
                         )
-                        val code = if (result.status == DeployStatus.ERROR) 500 else 200
-                        writeJson(output, code, result.toJson())
+                        writeJson(output, 500, err.toJson(), keepAlive = false)
                     }
-                    method == "POST" && path == "/flash/clear" -> {
-                        val result = handler.clearHotLoad()
-                        val code = if (result.status == DeployStatus.ERROR) 500 else 200
-                        writeJson(output, code, result.toJson())
-                    }
-                    method == "GET" && path == "/flash/inspect" -> {
-                        val opModeName = query["opMode"]?.let { java.net.URLDecoder.decode(it, "UTF-8") }
-                        val json = handler.inspectRegisteredOpModeJson(opModeName)
-                        writeJson(output, 200, json)
-                    }
-                    else -> {
-                        writeJson(output, 404, """{"error":"Not found: $method $path"}""")
-                    }
-                }
-            } catch (t: Throwable) {
-                logWarn("Error handling FlashFTC HTTP request", t)
-                runCatching {
-                    val out = BufferedOutputStream(client.getOutputStream())
-                    val err = DeployResult(
-                        status = DeployStatus.ERROR,
-                        message = t.message ?: t.javaClass.simpleName,
-                        errorDetails = t.stackTraceToString(),
-                    )
-                    writeJson(out, 500, err.toJson())
                 }
             }
+        } finally {
+            activeClients.remove(socket)
         }
     }
+
+    private fun drainSmallBodyIfPresent(input: InputStream, contentLength: Int): Boolean {
+        if (contentLength <= 0) return true
+        if (contentLength > MAX_DRAIN_BYTES) return false
+        val scratch = ByteArray(minOf(contentLength, 4_096))
+        var remaining = contentLength
+        while (remaining > 0) {
+            val n = input.read(scratch, 0, minOf(remaining, scratch.size))
+            if (n < 0) return false
+            remaining -= n
+        }
+        return true
+    }
+
+    private data class DeployHandlingOutcome(
+        val result: DeployResult,
+        val streamCleanForKeepAlive: Boolean,
+    )
 
     private fun handleDeployRequest(
         input: InputStream,
@@ -213,38 +357,64 @@ internal class HotReloadServer(
         contentEncoding: String?,
         forceStop: Boolean,
         forceReload: Boolean,
-    ): DeployResult {
+    ): DeployHandlingOutcome {
         if (contentLength < 0) {
-            return DeployResult(
-                status = DeployStatus.ERROR,
-                message = "Missing or invalid Content-Length header",
+            return DeployHandlingOutcome(
+                result = DeployResult(
+                    status = DeployStatus.ERROR,
+                    message = "Missing or invalid Content-Length header",
+                ),
+                streamCleanForKeepAlive = false,
             )
         }
         val isGzip = when {
             contentEncoding.isNullOrBlank() || contentEncoding.equals("identity", ignoreCase = true) -> false
             contentEncoding.equals("gzip", ignoreCase = true) -> true
             else -> {
-                return DeployResult(
-                    status = DeployStatus.ERROR,
-                    message = "Unsupported Content-Encoding: $contentEncoding",
+                return DeployHandlingOutcome(
+                    result = DeployResult(
+                        status = DeployStatus.ERROR,
+                        message = "Unsupported Content-Encoding: $contentEncoding",
+                    ),
+                    streamCleanForKeepAlive = false,
                 )
             }
         }
 
-        val parsed = if (isGzip) {
-            readGzippedDeployPayload(input, contentLength)
-        } else {
-            readRawDeployPayload(input, contentLength)
+        val parsed = try {
+            if (isGzip) {
+                readGzippedDeployPayload(input, contentLength)
+            } else {
+                readRawDeployPayload(input, contentLength)
+            }
+        } catch (t: Throwable) {
+            return DeployHandlingOutcome(
+                result = DeployResult(
+                    status = DeployStatus.ERROR,
+                    message = t.message ?: t.javaClass.simpleName,
+                    errorDetails = t.stackTraceToString(),
+                ),
+                streamCleanForKeepAlive = false,
+            )
         }
 
         val error = parsed.errorResult
-        if (error != null) return error
+        if (error != null) {
+            return DeployHandlingOutcome(
+                result = error,
+                streamCleanForKeepAlive = parsed.streamCleanForKeepAlive,
+            )
+        }
 
-        return handler.handleIncomingDeploy(
+        val result = handler.handleIncomingDeploy(
             manifest = parsed.manifest!!,
             dexBytes = parsed.dexBytes!!,
             forceStop = forceStop,
             forceReload = forceReload,
+        )
+        return DeployHandlingOutcome(
+            result = result,
+            streamCleanForKeepAlive = parsed.streamCleanForKeepAlive,
         )
     }
 
@@ -252,6 +422,7 @@ internal class HotReloadServer(
         val manifest: FlashManifest? = null,
         val dexBytes: ByteArray? = null,
         val errorResult: DeployResult? = null,
+        val streamCleanForKeepAlive: Boolean = false,
     )
 
     private fun readRawDeployPayload(input: InputStream, contentLength: Int): ParsedDeploy {
@@ -260,7 +431,8 @@ internal class HotReloadServer(
                 errorResult = DeployResult(
                     status = DeployStatus.ERROR,
                     message = "Deploy payload too short ($contentLength bytes)",
-                )
+                ),
+                streamCleanForKeepAlive = false,
             )
         }
 
@@ -270,7 +442,8 @@ internal class HotReloadServer(
                 errorResult = DeployResult(
                     status = DeployStatus.ERROR,
                     message = "Truncated deploy payload header",
-                )
+                ),
+                streamCleanForKeepAlive = false,
             )
         }
         val manifestLen = readBigEndianInt(lenBuf)
@@ -279,7 +452,8 @@ internal class HotReloadServer(
                 errorResult = DeployResult(
                     status = DeployStatus.ERROR,
                     message = "Invalid manifest length ($manifestLen) for body size $contentLength",
-                )
+                ),
+                streamCleanForKeepAlive = false,
             )
         }
 
@@ -289,12 +463,22 @@ internal class HotReloadServer(
                 errorResult = DeployResult(
                     status = DeployStatus.ERROR,
                     message = "Truncated manifest payload",
-                )
+                ),
+                streamCleanForKeepAlive = false,
             )
         }
         val manifest = FlashManifest.fromJson(String(manifestBytes, StandardCharsets.UTF_8))
 
         val dexLen = contentLength - 4 - manifestLen
+        if (dexLen > MAX_DEX_BYTES) {
+            return ParsedDeploy(
+                errorResult = DeployResult(
+                    status = DeployStatus.ERROR,
+                    message = "DEX payload exceeds maximum allowed size ($dexLen > $MAX_DEX_BYTES)",
+                ),
+                streamCleanForKeepAlive = false,
+            )
+        }
         val dexBytes = ByteArray(dexLen)
         val dexRead = readFully(input, dexBytes, 0, dexLen)
         if (dexRead != dexLen) {
@@ -302,11 +486,16 @@ internal class HotReloadServer(
                 errorResult = DeployResult(
                     status = DeployStatus.ERROR,
                     message = "Truncated DEX payload: expected $dexLen bytes, received $dexRead",
-                )
+                ),
+                streamCleanForKeepAlive = false,
             )
         }
 
-        return ParsedDeploy(manifest = manifest, dexBytes = dexBytes)
+        return ParsedDeploy(
+            manifest = manifest,
+            dexBytes = dexBytes,
+            streamCleanForKeepAlive = true,
+        )
     }
 
     private fun readGzippedDeployPayload(input: InputStream, compressedLength: Int): ParsedDeploy {
@@ -315,18 +504,20 @@ internal class HotReloadServer(
                 errorResult = DeployResult(
                     status = DeployStatus.ERROR,
                     message = "Empty gzip deploy payload",
-                )
+                ),
+                streamCleanForKeepAlive = true,
             )
         }
         val bounded = BoundedInputStream(input, compressedLength.toLong())
-        return GZIPInputStream(bounded, 16_384).use { gzipIn ->
+        val parsed = GZIPInputStream(bounded, 16_384).use { gzipIn ->
             val lenBuf = ByteArray(4)
             if (readFully(gzipIn, lenBuf, 0, 4) != 4) {
                 return@use ParsedDeploy(
                     errorResult = DeployResult(
                         status = DeployStatus.ERROR,
                         message = "Deploy payload too short after gzip decompression",
-                    )
+                    ),
+                    streamCleanForKeepAlive = false,
                 )
             }
             val manifestLen = readBigEndianInt(lenBuf)
@@ -335,7 +526,8 @@ internal class HotReloadServer(
                     errorResult = DeployResult(
                         status = DeployStatus.ERROR,
                         message = "Invalid manifest length ($manifestLen) in gzipped payload",
-                    )
+                    ),
+                    streamCleanForKeepAlive = false,
                 )
             }
             val manifestBytes = ByteArray(manifestLen)
@@ -344,7 +536,8 @@ internal class HotReloadServer(
                     errorResult = DeployResult(
                         status = DeployStatus.ERROR,
                         message = "Truncated manifest in gzipped payload",
-                    )
+                    ),
+                    streamCleanForKeepAlive = false,
                 )
             }
             val manifest = FlashManifest.fromJson(String(manifestBytes, StandardCharsets.UTF_8))
@@ -354,8 +547,18 @@ internal class HotReloadServer(
                 expectedSize = manifest.dexSizeBytes,
                 compressedLength = compressedLength,
             )
-            ParsedDeploy(manifest = manifest, dexBytes = dexBytes)
+            ParsedDeploy(
+                manifest = manifest,
+                dexBytes = dexBytes,
+                streamCleanForKeepAlive = true,
+            )
         }
+        if (!parsed.streamCleanForKeepAlive) {
+            return parsed
+        }
+        // Consume any trailing bytes within Content-Length so the next Keep-Alive request stays aligned
+        val fullyDrained = bounded.drainRemaining()
+        return parsed.copy(streamCleanForKeepAlive = fullyDrained)
     }
 
     private fun readRemainingDecompressedDex(
@@ -397,7 +600,12 @@ internal class HotReloadServer(
         }
     }
 
-    private fun writeJson(output: BufferedOutputStream, statusCode: Int, json: String) {
+    private fun writeJson(
+        output: BufferedOutputStream,
+        statusCode: Int,
+        json: String,
+        keepAlive: Boolean,
+    ) {
         val bodyBytes = json.toByteArray(StandardCharsets.UTF_8)
         val reason = when (statusCode) {
             200 -> "OK"
@@ -405,11 +613,16 @@ internal class HotReloadServer(
             404 -> "Not Found"
             else -> "Internal Server Error"
         }
-        val header = buildString(128) {
+        val header = buildString(160) {
             append("HTTP/1.1 $statusCode $reason\r\n")
             append("Content-Type: application/json; charset=utf-8\r\n")
             append("Content-Length: ${bodyBytes.size}\r\n")
-            append("Connection: close\r\n")
+            if (keepAlive) {
+                append("Connection: keep-alive\r\n")
+                append("Keep-Alive: timeout=${(idleTimeoutMs / 1000).coerceAtLeast(1)}\r\n")
+            } else {
+                append("Connection: close\r\n")
+            }
             append("\r\n")
         }
         output.write(header.toByteArray(StandardCharsets.US_ASCII))
@@ -497,13 +710,30 @@ internal class HotReloadServer(
             return n
         }
 
+        fun drainRemaining(): Boolean {
+            if (remaining <= 0L) return true
+            val scratch = ByteArray(minOf(remaining, 4_096L).toInt())
+            while (remaining > 0L) {
+                val toRead = minOf(remaining, scratch.size.toLong()).toInt()
+                val n = delegate.read(scratch, 0, toRead)
+                if (n < 0) return false
+                remaining -= n
+            }
+            return true
+        }
+
         override fun close() {
-            // Intentionally do NOT close the underlying socket stream so the HTTP response can be written.
+            // Intentionally do NOT close the underlying socket stream so the HTTP response and
+            // subsequent Keep-Alive requests can continue over the same socket.
         }
     }
 
     companion object {
         private const val TAG = "FlashFTC:HTTP"
+        private const val DEFAULT_IDLE_TIMEOUT_MS = 60_000
+        private const val DEFAULT_REQUEST_TIMEOUT_MS = 30_000
+        private const val MAX_EMPTY_PREAMBLE_LINES = 4
+        private const val MAX_DRAIN_BYTES = 65_536
         private const val MAX_MANIFEST_BYTES = 4 * 1024 * 1024
         private const val MAX_DEX_BYTES = 64 * 1024 * 1024
     }

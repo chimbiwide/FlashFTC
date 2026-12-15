@@ -7,6 +7,7 @@ import com.flashftc.adb.ConnectionManager
 import com.flashftc.adb.ConnectionMode
 import com.flashftc.adb.FlashServerUnreachableException
 import com.flashftc.adb.FlashTransportClient
+import com.flashftc.adb.PersistentFlashSession
 import com.flashftc.protocol.DeployResult
 import com.flashftc.protocol.DeployStatus
 import com.flashftc.protocol.DexClassNameReader
@@ -293,7 +294,17 @@ private fun cmdWatch(parsed: ParsedArgs) {
     val client = FlashTransportClient(manager.protocol, config.serverPort)
 
     var cachedTarget: AdbDevice? = runCatching { manager.resolveTarget(config) }.getOrNull()
+    var activeSession: PersistentFlashSession? = null
     var lastDeployedSha: String? = null
+
+    fun sessionFor(target: AdbDevice): PersistentFlashSession {
+        val existing = activeSession
+        if (existing != null && existing.serial == target.serial && !existing.isClosed) {
+            return existing
+        }
+        runCatching { existing?.close() }
+        return client.openSession(target.serial).also { activeSession = it }
+    }
 
     fun deployOnce(reason: String) {
         val loaded = readConsistentPayload(dexFile, explicitManifest, manifestFile, packagesFlag)
@@ -317,7 +328,8 @@ private fun cmdWatch(parsed: ParsedArgs) {
         val effectiveCompress = compressOverride ?: FlashTransportClient.shouldAutoCompress(target.transport, dexBytes.size)
         val t0 = System.nanoTime()
         try {
-            val result = client.deployDirect(
+            val session = sessionFor(target)
+            val result = session.deployDirect(
                 device = target,
                 manifest = manifest,
                 dexBytes = dexBytes,
@@ -343,7 +355,9 @@ private fun cmdWatch(parsed: ParsedArgs) {
         } catch (e: FlashServerUnreachableException) {
             System.err.println("[${nowStamp()}] FlashFTC runtime unreachable on ${target.displayName}: ${e.message}")
         } catch (e: AdbException) {
-            // Device may have unplugged/reconnected — force fresh target resolution on next change
+            // Device may have unplugged/reconnected — drop persistent session & re-resolve on next change
+            runCatching { activeSession?.close() }
+            activeSession = null
             cachedTarget = null
             System.err.println("[${nowStamp()}] ADB error (will re-resolve on next change): ${e.message}")
         } catch (e: Exception) {
@@ -352,69 +366,73 @@ private fun cmdWatch(parsed: ParsedArgs) {
     }
 
     val targetLabel = cachedTarget?.displayName ?: "auto (${config.mode})"
-    println("⚡ FlashFTC Watch active -> $targetLabel")
+    println("⚡ FlashFTC Watch active -> $targetLabel (persistent keep-alive)")
     println("   Watching: ${dexFile.absolutePath} (debounce=${debounceMs}ms, Ctrl+C to stop)")
 
-    if (!parsed.flags.containsKey("no-initial") && dexFile.isFile && dexFile.length() > 0L) {
-        deployOnce("initial")
-    }
-
-    val watchedNames = buildSet {
-        add(dexFile.name)
-        if (manifestFile.parentFile == watchDir) {
-            add(manifestFile.name)
+    try {
+        if (!parsed.flags.containsKey("no-initial") && dexFile.isFile && dexFile.length() > 0L) {
+            deployOnce("initial")
         }
-    }
 
-    FileSystems.getDefault().newWatchService().use { watchService ->
-        watchDir.toPath().register(
-            watchService,
-            StandardWatchEventKinds.ENTRY_CREATE,
-            StandardWatchEventKinds.ENTRY_MODIFY,
-        )
-
-        while (!Thread.currentThread().isInterrupted) {
-            val key = try {
-                watchService.take()
-            } catch (_: InterruptedException) {
-                break
+        val watchedNames = buildSet {
+            add(dexFile.name)
+            if (manifestFile.parentFile == watchDir) {
+                add(manifestFile.name)
             }
+        }
 
-            var triggered = false
-            for (event in key.pollEvents()) {
-                val kind = event.kind()
-                if (kind == StandardWatchEventKinds.OVERFLOW) {
-                    triggered = true
-                    continue
-                }
-                val changed = (event.context() as? Path)?.fileName?.toString()
-                if (changed != null && changed in watchedNames) {
-                    triggered = true
-                }
-            }
-            if (!key.reset()) {
-                System.err.println("[${nowStamp()}] Watched directory is no longer valid: ${watchDir.absolutePath}")
-                break
-            }
-            if (!triggered) continue
+        FileSystems.getDefault().newWatchService().use { watchService ->
+            watchDir.toPath().register(
+                watchService,
+                StandardWatchEventKinds.ENTRY_CREATE,
+                StandardWatchEventKinds.ENTRY_MODIFY,
+            )
 
-            // Debounce burst writes (e.g., payload.dex + manifest.json written back-to-back)
-            val deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(debounceMs)
-            while (true) {
-                val remainingMs = TimeUnit.NANOSECONDS.toMillis(deadlineNs - System.nanoTime())
-                if (remainingMs <= 0L) break
-                val extraKey = try {
-                    watchService.poll(remainingMs, TimeUnit.MILLISECONDS)
+            while (!Thread.currentThread().isInterrupted) {
+                val key = try {
+                    watchService.take()
                 } catch (_: InterruptedException) {
-                    Thread.currentThread().interrupt()
-                    return
-                } ?: break
-                extraKey.pollEvents()
-                if (!extraKey.reset()) break
-            }
+                    break
+                }
 
-            deployOnce("change")
+                var triggered = false
+                for (event in key.pollEvents()) {
+                    val kind = event.kind()
+                    if (kind == StandardWatchEventKinds.OVERFLOW) {
+                        triggered = true
+                        continue
+                    }
+                    val changed = (event.context() as? Path)?.fileName?.toString()
+                    if (changed != null && changed in watchedNames) {
+                        triggered = true
+                    }
+                }
+                if (!key.reset()) {
+                    System.err.println("[${nowStamp()}] Watched directory is no longer valid: ${watchDir.absolutePath}")
+                    break
+                }
+                if (!triggered) continue
+
+                // Debounce burst writes (e.g., payload.dex + manifest.json written back-to-back)
+                val deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(debounceMs)
+                while (true) {
+                    val remainingMs = TimeUnit.NANOSECONDS.toMillis(deadlineNs - System.nanoTime())
+                    if (remainingMs <= 0L) break
+                    val extraKey = try {
+                        watchService.poll(remainingMs, TimeUnit.MILLISECONDS)
+                    } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        return
+                    } ?: break
+                    extraKey.pollEvents()
+                    if (!extraKey.reset()) break
+                }
+
+                deployOnce("change")
+            }
         }
+    } finally {
+        runCatching { activeSession?.close() }
     }
 }
 
@@ -518,44 +536,51 @@ private fun cmdBench(parsed: ParsedArgs) {
     }
 
     var serverOnline = false
-    runBench("FlashFTC GET /flash/ping") {
-        val ok = client.ping(target.serial)
-        if (!ok) throw FlashServerUnreachableException(target.serial, config.serverPort)
-        serverOnline = true
-    }
-
-    if (serverOnline) {
-        runBench("FlashFTC GET /flash/status") {
-            client.getStatus(target.serial)
+    client.openSession(target.serial).use { session ->
+        runBench("FlashFTC GET /flash/ping") {
+            val ok = session.ping()
+            if (!ok) throw FlashServerUnreachableException(target.serial, config.serverPort)
+            serverOnline = true
         }
-    }
 
-    val payloadPath = parsed.flags["payload"] ?: parsed.positionals.firstOrNull()
-    if (serverOnline && payloadPath != null) {
-        val dexFile = File(payloadPath)
-        require(dexFile.isFile) { "Benchmark payload DEX not found: ${dexFile.absolutePath}" }
-        val explicitManifest = parsed.flags["manifest"]?.let(::File)
-        val (manifest, dexBytes) = loadPayloadAndManifest(dexFile, explicitManifest, parsed.flags["packages"])
-        val compressOverride = compressionOverrideFrom(parsed)
-        val useGzip = compressOverride ?: FlashTransportClient.shouldAutoCompress(target.transport, dexBytes.size)
-        val enc = if (useGzip) "gzip" else "raw"
-        val forceReload = parsed.flags.containsKey("force")
-        var lastResult: DeployResult? = null
-        runBench("POST /flash/deploy ($enc)") {
-            lastResult = client.deployDirect(
-                device = target,
-                manifest = manifest,
-                dexBytes = dexBytes,
-                forceStop = parsed.flags.containsKey("force-stop"),
-                forceReload = forceReload,
-                compress = compressOverride,
-            )
-        }
-        lastResult?.let { res ->
-            formatOnHubTimingLine(res, res.reloadTimeMs)?.let { breakdown ->
-                println()
-                println("  Last deploy (${res.status}): $breakdown")
+        if (serverOnline) {
+            runBench("FlashFTC GET /flash/status") {
+                session.getStatus()
             }
+        }
+
+        val payloadPath = parsed.flags["payload"] ?: parsed.positionals.firstOrNull()
+        if (serverOnline && payloadPath != null) {
+            val dexFile = File(payloadPath)
+            require(dexFile.isFile) { "Benchmark payload DEX not found: ${dexFile.absolutePath}" }
+            val explicitManifest = parsed.flags["manifest"]?.let(::File)
+            val (manifest, dexBytes) = loadPayloadAndManifest(dexFile, explicitManifest, parsed.flags["packages"])
+            val compressOverride = compressionOverrideFrom(parsed)
+            val useGzip = compressOverride ?: FlashTransportClient.shouldAutoCompress(target.transport, dexBytes.size)
+            val enc = if (useGzip) "gzip" else "raw"
+            val forceReload = parsed.flags.containsKey("force")
+            var lastResult: DeployResult? = null
+            runBench("POST /flash/deploy ($enc)") {
+                lastResult = session.deployDirect(
+                    device = target,
+                    manifest = manifest,
+                    dexBytes = dexBytes,
+                    forceStop = parsed.flags.containsKey("force-stop"),
+                    forceReload = forceReload,
+                    compress = compressOverride,
+                )
+            }
+            lastResult?.let { res ->
+                formatOnHubTimingLine(res, res.reloadTimeMs)?.let { breakdown ->
+                    println()
+                    println("  Last deploy (${res.status}): $breakdown")
+                }
+            }
+        }
+
+        if (serverOnline) {
+            println()
+            println("  Keep-Alive tunnels opened: ${session.connectCount}")
         }
     }
     println()

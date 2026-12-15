@@ -22,8 +22,9 @@ import java.io.File
 
 /**
  * Incrementally packages compiled TeamCode `.class` files (minus `@Pinned` / `@HotReloadExclude` /
- * `R` / `BuildConfig`) into a compact `payload.dex` + pre-indexed `manifest.json` ready for
- * sub-second hot-loading.
+ * `R` / `BuildConfig`) into a compact `payload.dex` + pre-indexed `manifest.json` (and, when a
+ * prior deployed base exists in `delta-state.json`, a tiny `delta.dex` + `delta-manifest.json`
+ * overlay containing only changed classes) ready for sub-second hot-loading.
  *
  * Uses `@OutputFile` for `payload.dex` and `manifest.json` while storing the persistent per-class
  * intermediate DEX cache in `@Internal dexCacheDirectory` (`build/intermediates/flashftc/dex-cache/`)
@@ -63,6 +64,12 @@ abstract class FlashDexTask : DefaultTask() {
 
     @get:Input
     abstract val incrementalDex: Property<Boolean>
+
+    @get:Input
+    abstract val deltaDex: Property<Boolean>
+
+    @get:Input
+    abstract val lazyFullMerge: Property<Boolean>
 
     @get:Internal
     abstract val outputDirectory: DirectoryProperty
@@ -117,9 +124,29 @@ abstract class FlashDexTask : DefaultTask() {
         val workDir = File(outDir, "work")
         val sdkDir = androidSdkPath.orNull?.takeIf { it.isNotBlank() }?.let(::File)
 
-        val compileResult = DexCompiler.compile(
+        val minApiVal = minApi.get()
+        val pinnedSorted = outcome.pinnedClassNames.sorted()
+        val pinnedPkgsSorted = pinnedPackages.get().sorted()
+        val sourceModule = sourceModulePath.get()
+        val configHash = DeltaStateStore.computeConfigHash(
+            minApi = minApiVal,
+            sourceModule = sourceModule,
+            hotReloadPackages = hotPkgs,
+            pinnedClasses = pinnedSorted,
+            pinnedPackages = pinnedPkgsSorted,
+        )
+
+        val deltaState = if (deltaDex.get()) DeltaStateStore.loadDeltaState(outDir) else null
+        val eligibleDeltaState = deltaState?.takeIf { state ->
+            state.minApi == minApiVal &&
+                state.configHash == configHash &&
+                state.deltaDepth < DeltaStateStore.MAX_DELTA_DEPTH
+        }
+        val canSkipFullMerge = lazyFullMerge.get() && outDexFile.isFile && outManifestFile.isFile
+
+        val compileResult = DexCompiler.compileWithOptionalDelta(
             classes = outcome.includedClasses,
-            minApi = minApi.get(),
+            minApi = minApiVal,
             androidJar = androidJar.orNull?.asFile,
             classDirectories = classDirFiles,
             classpathFiles = compileClasspath.files,
@@ -127,43 +154,21 @@ abstract class FlashDexTask : DefaultTask() {
             workDir = workDir,
             androidSdkDir = sdkDir,
             incremental = incrementalDex.get(),
+            deltaBaseSnapshots = eligibleDeltaState?.baseClassSnapshots,
+            lazyFullMerge = canSkipFullMerge,
         )
-        val dexBytes = compileResult.dexBytes
         val stats = compileResult.stats
+        val nowMs = System.currentTimeMillis()
 
-        val sha256 = FlashConstants.sha256Hex(dexBytes)
-        val pinnedSorted = outcome.pinnedClassNames.sorted()
-        val pinnedPkgsSorted = pinnedPackages.get().sorted()
-        val sourceModule = sourceModulePath.get()
-
-        // Reuse existing output files when cache-hit matches all manifest metadata (avoids churning generationId)
-        val existingManifest = if (stats.strategy == "cache-hit" && outDexFile.isFile && outManifestFile.isFile) {
-            runCatching { FlashManifest.fromJson(outManifestFile.readText(Charsets.UTF_8)) }.getOrNull()
-        } else {
-            null
-        }
-        val manifestUnchanged = existingManifest != null &&
-            outDexFile.length() == dexBytes.size.toLong() &&
-            existingManifest.sha256 == sha256 &&
-            existingManifest.preIndexed &&
-            existingManifest.classCount == outcome.includedClasses.size &&
-            existingManifest.hotReloadPackages == hotPkgs &&
-            existingManifest.pinnedClasses == pinnedSorted &&
-            existingManifest.pinnedPackages == pinnedPkgsSorted &&
-            existingManifest.sourceModule == sourceModule &&
-            existingManifest.opModeClasses == outcome.opModeClasses &&
-            existingManifest.registrarClasses == outcome.registrarClasses &&
-            existingManifest.beforeReloadClasses == outcome.beforeReloadClasses &&
-            existingManifest.afterReloadClasses == outcome.afterReloadClasses &&
-            existingManifest.hardwareClasses == outcome.hardwareClasses
-
-        if (!manifestUnchanged) {
-            val nowMs = System.currentTimeMillis()
-            val generationId = "gen-${nowMs}-${sha256.take(8)}"
-            val manifest = FlashManifest(
-                generationId = generationId,
-                sha256 = sha256,
-                dexSizeBytes = dexBytes.size.toLong(),
+        val deltaOutput = compileResult.deltaOutput
+        var deltaSummary = ""
+        if (deltaOutput != null && eligibleDeltaState != null) {
+            val deltaSha = FlashConstants.sha256Hex(deltaOutput.dexBytes)
+            val deltaDepth = eligibleDeltaState.deltaDepth + 1
+            val deltaManifest = FlashManifest(
+                generationId = "delta-${nowMs}-${deltaSha.take(8)}",
+                sha256 = deltaSha,
+                dexSizeBytes = deltaOutput.dexBytes.size.toLong(),
                 classCount = outcome.includedClasses.size,
                 buildTimestampMs = nowMs,
                 hotReloadPackages = hotPkgs,
@@ -176,16 +181,111 @@ abstract class FlashDexTask : DefaultTask() {
                 afterReloadClasses = outcome.afterReloadClasses,
                 hardwareClasses = outcome.hardwareClasses,
                 preIndexed = true,
+                deltaBaseGenerationId = eligibleDeltaState.baseGenId,
+                deltaBaseSha256 = eligibleDeltaState.baseSha256,
+                deltaDepth = deltaDepth,
+                deltaClassCount = deltaOutput.changedClassNames.size,
             )
-            outDexFile.writeBytes(dexBytes)
-            outManifestFile.writeText(manifest.toJson(), Charsets.UTF_8)
+            DeltaStateStore.writeAtomically(
+                File(outDir, DeltaStateStore.DELTA_DEX_FILE_NAME),
+                deltaOutput.dexBytes,
+            )
+            DeltaStateStore.writeAtomically(
+                File(outDir, DeltaStateStore.DELTA_MANIFEST_FILE_NAME),
+                deltaManifest.toJson().toByteArray(Charsets.UTF_8),
+            )
+            deltaSummary = ", delta=${deltaOutput.changedClassNames.size} cls (${"%.1f".format(deltaOutput.dexBytes.size / 1024.0)} KB, depth=$deltaDepth)"
+        } else {
+            DeltaStateStore.deleteDeltaPayload(outDir)
         }
+
+        val fullDexBytes = compileResult.fullDexBytes
+        var displaySizeKb: Double
+        var displayShaPrefix: String
+        if (fullDexBytes != null) {
+            val sha256 = FlashConstants.sha256Hex(fullDexBytes)
+            displaySizeKb = fullDexBytes.size / 1024.0
+            displayShaPrefix = sha256.take(12)
+
+            // Reuse existing output files when cache-hit matches all manifest metadata (avoids churning generationId)
+            val existingManifest = if (stats.strategy == "cache-hit" && outDexFile.isFile && outManifestFile.isFile) {
+                runCatching { FlashManifest.fromJson(outManifestFile.readText(Charsets.UTF_8)) }.getOrNull()
+            } else {
+                null
+            }
+            val manifestUnchanged = existingManifest != null &&
+                outDexFile.length() == fullDexBytes.size.toLong() &&
+                existingManifest.sha256 == sha256 &&
+                existingManifest.preIndexed &&
+                !existingManifest.isDelta &&
+                existingManifest.classCount == outcome.includedClasses.size &&
+                existingManifest.hotReloadPackages == hotPkgs &&
+                existingManifest.pinnedClasses == pinnedSorted &&
+                existingManifest.pinnedPackages == pinnedPkgsSorted &&
+                existingManifest.sourceModule == sourceModule &&
+                existingManifest.opModeClasses == outcome.opModeClasses &&
+                existingManifest.registrarClasses == outcome.registrarClasses &&
+                existingManifest.beforeReloadClasses == outcome.beforeReloadClasses &&
+                existingManifest.afterReloadClasses == outcome.afterReloadClasses &&
+                existingManifest.hardwareClasses == outcome.hardwareClasses
+
+            if (!manifestUnchanged) {
+                val generationId = "gen-${nowMs}-${sha256.take(8)}"
+                val manifest = FlashManifest(
+                    generationId = generationId,
+                    sha256 = sha256,
+                    dexSizeBytes = fullDexBytes.size.toLong(),
+                    classCount = outcome.includedClasses.size,
+                    buildTimestampMs = nowMs,
+                    hotReloadPackages = hotPkgs,
+                    pinnedClasses = pinnedSorted,
+                    pinnedPackages = pinnedPkgsSorted,
+                    sourceModule = sourceModule,
+                    opModeClasses = outcome.opModeClasses,
+                    registrarClasses = outcome.registrarClasses,
+                    beforeReloadClasses = outcome.beforeReloadClasses,
+                    afterReloadClasses = outcome.afterReloadClasses,
+                    hardwareClasses = outcome.hardwareClasses,
+                    preIndexed = true,
+                )
+                DeltaStateStore.writeAtomically(outDexFile, fullDexBytes)
+                DeltaStateStore.writeAtomically(outManifestFile, manifest.toJson().toByteArray(Charsets.UTF_8))
+            }
+        } else {
+            val deltaBytes = requireNotNull(deltaOutput).dexBytes
+            displaySizeKb = deltaBytes.size / 1024.0
+            displayShaPrefix = FlashConstants.sha256Hex(deltaBytes).take(12)
+        }
+
+        val classMap = LinkedHashMap<String, String>(outcome.includedClasses.size)
+        for (cls in outcome.includedClasses) {
+            classMap[cls.binaryName] = cls.contentSha256
+        }
+        DeltaStateStore.saveBuildSnapshots(
+            outDir,
+            BuildClassSnapshots(
+                minApi = minApiVal,
+                configHash = configHash,
+                mergedKey = compileResult.mergedKey,
+                fullPayloadFresh = (fullDexBytes != null),
+                sourceModule = sourceModule,
+                hotReloadPackages = hotPkgs,
+                pinnedClasses = pinnedSorted,
+                pinnedPackages = pinnedPkgsSorted,
+                opModeClasses = outcome.opModeClasses,
+                registrarClasses = outcome.registrarClasses,
+                beforeReloadClasses = outcome.beforeReloadClasses,
+                afterReloadClasses = outcome.afterReloadClasses,
+                hardwareClasses = outcome.hardwareClasses,
+                classes = classMap,
+            ),
+        )
 
         val elapsedMs = (System.nanoTime() - t0) / 1_000_000L
         logger.lifecycle(
-            "FlashFTC DEX built: {} classes ({} KB, {} OpModes, {} pinned) in {}ms [mode={}, compiled={}/{}, merge={}ms, scan={}ms, sha256={}]",
+            "FlashFTC DEX built: {} classes ({} KB, {} OpModes, {} pinned) in {}ms [mode={}, compiled={}/{}, merge={}ms, scan={}ms{}, sha256={}]",
             outcome.includedClasses.size,
-            "%.1f".format(dexBytes.size / 1024.0),
+            "%.1f".format(displaySizeKb),
             outcome.opModeClasses.size,
             outcome.pinnedClassNames.size,
             elapsedMs,
@@ -194,7 +294,8 @@ abstract class FlashDexTask : DefaultTask() {
             stats.totalClasses,
             stats.mergeMs,
             scanMs,
-            sha256.take(12),
+            deltaSummary,
+            displayShaPrefix,
         )
     }
 }

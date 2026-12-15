@@ -14,6 +14,19 @@ import com.qualcomm.robotcore.util.RobotLog
 import org.firstinspires.ftc.robotcore.internal.opmode.OpModeMeta
 import java.lang.reflect.Method
 import java.lang.reflect.Modifier
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadFactory
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+
+internal data class LoadedClassEntry(
+    val className: String,
+    val loadedClass: Class<*>? = null,
+    val loadWarning: String? = null,
+    val loadError: Throwable? = null,
+)
 
 internal data class DiscoveredOpMode(
     val meta: OpModeMeta,
@@ -48,6 +61,24 @@ internal data class ScanResult(
  */
 internal object ClassScanner {
     private const val TAG = "FlashFTC:Scanner"
+    internal const val PARALLEL_LOAD_THRESHOLD = 4
+    internal const val LOADER_THREAD_COUNT = 4
+
+    private val loaderThreadCounter = AtomicInteger(1)
+    private val loaderPool: ThreadPoolExecutor = ThreadPoolExecutor(
+        LOADER_THREAD_COUNT,
+        LOADER_THREAD_COUNT,
+        120L,
+        TimeUnit.SECONDS,
+        LinkedBlockingQueue(),
+        ThreadFactory { r ->
+            Thread(r, "FlashFTC-Loader-${loaderThreadCounter.getAndIncrement()}").apply {
+                isDaemon = true
+            }
+        },
+    ).apply {
+        allowCoreThreadTimeOut(true)
+    }
 
     private val HARDWARE_ANNOTATION_NAMES = setOf(
         "com.qualcomm.robotcore.hardware.configuration.annotations.I2cDeviceType",
@@ -146,6 +177,95 @@ internal object ClassScanner {
         return ArrayList(all)
     }
 
+    /**
+     * Loads [candidates] via [classLoader], fanning out across the persistent 4-thread
+     * `FlashFTC-Loader` daemon pool (matching RK3328's 4 Cortex-A53 cores) when
+     * `candidates.size >= PARALLEL_LOAD_THRESHOLD`, and returns results in exact candidate index order.
+     */
+    internal fun loadClassesForPreIndexed(
+        candidates: List<String>,
+        classLoader: ClassLoader,
+    ): Array<LoadedClassEntry> {
+        val n = candidates.size
+        if (n == 0) return emptyArray()
+        if (n < PARALLEL_LOAD_THRESHOLD) {
+            return Array(n) { i -> tryLoadClass(classLoader, candidates[i]) }
+        }
+
+        val outcomes = arrayOfNulls<LoadedClassEntry>(n)
+        runParallelIndexLoop(n) { idx ->
+            outcomes[idx] = tryLoadClass(classLoader, candidates[idx])
+        }
+        return Array(n) { i -> outcomes[i] ?: tryLoadClass(classLoader, candidates[i]) }
+    }
+
+    private fun runParallelIndexLoop(count: Int, task: (Int) -> Unit) {
+        val nextIndex = AtomicInteger(0)
+        val workerCount = minOf(LOADER_THREAD_COUNT, count)
+        val poolWorkers = (workerCount - 1).coerceAtLeast(0)
+        val latch = CountDownLatch(poolWorkers)
+
+        val workLoop = {
+            while (true) {
+                val idx = nextIndex.getAndIncrement()
+                if (idx >= count) break
+                task(idx)
+            }
+        }
+
+        for (w in 0 until poolWorkers) {
+            val submitted = try {
+                loaderPool.execute {
+                    try {
+                        workLoop()
+                    } finally {
+                        latch.countDown()
+                    }
+                }
+                true
+            } catch (_: Throwable) {
+                false
+            }
+            if (!submitted) {
+                latch.countDown()
+            }
+        }
+
+        // Calling thread participates as worker #0 to avoid an idle context switch
+        workLoop()
+
+        if (poolWorkers > 0) {
+            try {
+                latch.await()
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
+        }
+    }
+
+    private fun tryLoadClass(classLoader: ClassLoader, className: String): LoadedClassEntry {
+        return try {
+            LoadedClassEntry(
+                className = className,
+                loadedClass = classLoader.loadClass(className),
+            )
+        } catch (t: Throwable) {
+            LoadedClassEntry(
+                className = className,
+                loadWarning = "Failed to load $className: ${t.javaClass.simpleName}: ${t.message}",
+                loadError = t,
+            )
+        }
+    }
+
+    private data class OpModeCandidateOutcome(
+        val opMode: DiscoveredOpMode? = null,
+        val warning: String? = null,
+        val error: Throwable? = null,
+        val errorClassName: String? = null,
+        val isLoadError: Boolean = false,
+    )
+
     private fun scanPreIndexed(
         manifest: FlashManifest,
         classLoader: ClassLoader,
@@ -162,20 +282,64 @@ internal object ClassScanner {
             manifest.afterReloadClasses.isNotEmpty() ||
             manifest.hardwareClasses.isNotEmpty()
 
-        // Ultra-fast common path: only @TeleOp/@Autonomous OpMode classes (zero declaredMethods/annotations)
+        // Ultra-fast common path: only @TeleOp/@Autonomous OpMode classes (zero declaredMethods)
         if (!hasExtras) {
-            var inspected = 0
-            val seen = if (manifest.opModeClasses.size > 1) HashSet<String>(manifest.opModeClasses.size * 2) else null
-            for (i in manifest.opModeClasses.indices) {
-                val className = manifest.opModeClasses[i]
-                if (seen != null && !seen.add(className)) continue
-                inspected++
-                val clazz = loadClassOrWarn(classLoader, className, warnings) ?: continue
-                try {
-                    scanOpModeClass(clazz, opModes, warnings)
-                } catch (t: Throwable) {
-                    warnings.add("Error inspecting $className: ${t.javaClass.simpleName}: ${t.message}")
-                    RobotLog.ww(TAG, t, "Error inspecting class %s", className)
+            val candidates = deduplicateOrdered(manifest.opModeClasses)
+            if (candidates.size >= PARALLEL_LOAD_THRESHOLD) {
+                val outcomes = arrayOfNulls<OpModeCandidateOutcome>(candidates.size)
+                runParallelIndexLoop(candidates.size) { idx ->
+                    val className = candidates[idx]
+                    val loaded = tryLoadClass(classLoader, className)
+                    val clazz = loaded.loadedClass
+                    if (clazz == null) {
+                        outcomes[idx] = OpModeCandidateOutcome(
+                            warning = loaded.loadWarning,
+                            error = loaded.loadError,
+                            errorClassName = className,
+                            isLoadError = true,
+                        )
+                    } else {
+                        val localOpModes = ArrayList<DiscoveredOpMode>(1)
+                        val localWarnings = ArrayList<String>(1)
+                        var inspectErr: Throwable? = null
+                        try {
+                            scanOpModeClass(clazz, localOpModes, localWarnings)
+                        } catch (t: Throwable) {
+                            localWarnings.add("Error inspecting $className: ${t.javaClass.simpleName}: ${t.message}")
+                            inspectErr = t
+                        }
+                        outcomes[idx] = OpModeCandidateOutcome(
+                            opMode = localOpModes.firstOrNull(),
+                            warning = localWarnings.firstOrNull(),
+                            error = inspectErr,
+                            errorClassName = className,
+                            isLoadError = false,
+                        )
+                    }
+                }
+                for (i in outcomes.indices) {
+                    val outcome = outcomes[i] ?: continue
+                    outcome.opMode?.let { opModes.add(it) }
+                    outcome.warning?.let { warnings.add(it) }
+                    val err = outcome.error
+                    if (err != null && outcome.errorClassName != null) {
+                        if (outcome.isLoadError) {
+                            RobotLog.ww(TAG, err, "Skipping unloadable class %s", outcome.errorClassName)
+                        } else {
+                            RobotLog.ww(TAG, err, "Error inspecting class %s", outcome.errorClassName)
+                        }
+                    }
+                }
+            } else {
+                for (i in candidates.indices) {
+                    val className = candidates[i]
+                    val clazz = loadClassOrWarn(classLoader, className, warnings) ?: continue
+                    try {
+                        scanOpModeClass(clazz, opModes, warnings)
+                    } catch (t: Throwable) {
+                        warnings.add("Error inspecting $className: ${t.javaClass.simpleName}: ${t.message}")
+                        RobotLog.ww(TAG, t, "Error inspecting class %s", className)
+                    }
                 }
             }
             return ScanResult(
@@ -185,7 +349,7 @@ internal object ClassScanner {
                 afterReloadHooks = afterHooks,
                 hardwareConfigClasses = hardwareClasses,
                 warnings = warnings,
-                inspectedClassCount = inspected,
+                inspectedClassCount = candidates.size,
             )
         }
 
@@ -195,10 +359,17 @@ internal object ClassScanner {
         val afterSet = manifest.afterReloadClasses.toHashSet()
         val hardwareSet = manifest.hardwareClasses.toHashSet()
         val candidates = collectPreIndexedCandidates(manifest)
+        val loadedEntries = loadClassesForPreIndexed(candidates, classLoader)
 
-        for (i in candidates.indices) {
-            val className = candidates[i]
-            val clazz = loadClassOrWarn(classLoader, className, warnings) ?: continue
+        for (i in loadedEntries.indices) {
+            val entry = loadedEntries[i]
+            val className = entry.className
+            val clazz = entry.loadedClass
+            if (clazz == null) {
+                entry.loadWarning?.let { warnings.add(it) }
+                entry.loadError?.let { RobotLog.ww(TAG, it, "Skipping unloadable class %s", className) }
+                continue
+            }
             try {
                 if (className in opModeSet) {
                     scanOpModeClass(clazz, opModes, warnings)
@@ -235,6 +406,13 @@ internal object ClassScanner {
             warnings = warnings,
             inspectedClassCount = candidates.size,
         )
+    }
+
+    private fun deduplicateOrdered(names: List<String>): List<String> {
+        if (names.size <= 1) return names
+        val seen = LinkedHashSet<String>(names.size * 2)
+        seen.addAll(names)
+        return ArrayList(seen)
     }
 
     private fun scanAllClasses(

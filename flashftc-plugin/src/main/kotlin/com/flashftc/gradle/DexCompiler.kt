@@ -33,6 +33,19 @@ internal data class DexCompileResult(
     val stats: DexCompileStats,
 )
 
+internal data class DeltaDexOutput(
+    val dexBytes: ByteArray,
+    val changedClassNames: List<String>,
+    val mergeMs: Long,
+)
+
+internal data class DexCompileWithDeltaResult(
+    val fullDexBytes: ByteArray?,
+    val deltaOutput: DeltaDexOutput?,
+    val mergedKey: String,
+    val stats: DexCompileStats,
+)
+
 internal data class CachedDexInput(
     val binaryName: String,
     val diskFile: File,
@@ -135,6 +148,51 @@ internal object DexCompiler {
         incremental: Boolean = true,
         backendOverride: DexBackend? = null,
     ): DexCompileResult {
+        val result = compileWithOptionalDelta(
+            classes = classes,
+            minApi = minApi,
+            androidJar = androidJar,
+            classDirectories = classDirectories,
+            classpathFiles = classpathFiles,
+            cacheDir = cacheDir,
+            workDir = workDir,
+            androidSdkDir = androidSdkDir,
+            incremental = incremental,
+            deltaBaseSnapshots = null,
+            lazyFullMerge = false,
+            backendOverride = backendOverride,
+        )
+        return DexCompileResult(
+            dexBytes = requireNotNull(result.fullDexBytes) {
+                "Full DEX bytes missing when lazyFullMerge=false"
+            },
+            stats = result.stats,
+        )
+    }
+
+    /**
+     * Incrementally compiles changed `.class` files into `dex-cache/` and optionally emits a tiny
+     * delta DEX overlay containing ONLY the classes that changed relative to [deltaBaseSnapshots].
+     *
+     * When [lazyFullMerge] is `true` and a valid [DeltaDexOutput] is produced, the expensive full
+     * N-class merge is skipped (leaving `fullDexBytes = null` while keeping `dex-cache/` completely
+     * up to date so [materializeFullDexFromCache] can merge on-demand if `DELTA_BASE_MISMATCH` occurs).
+     */
+    fun compileWithOptionalDelta(
+        classes: List<ScannedClassInfo>,
+        minApi: Int,
+        androidJar: File?,
+        classDirectories: Collection<File> = emptyList(),
+        classpathFiles: Collection<File>,
+        cacheDir: File,
+        workDir: File,
+        androidSdkDir: File?,
+        incremental: Boolean = true,
+        deltaBaseSnapshots: Map<String, String>? = null,
+        maxDeltaClasses: Int = DeltaStateStore.MAX_DELTA_CLASSES,
+        lazyFullMerge: Boolean = false,
+        backendOverride: DexBackend? = null,
+    ): DexCompileWithDeltaResult {
         require(classes.isNotEmpty()) {
             "No hot-reloadable .class files found to dex. Check flashFtc.hotReloadPackages."
         }
@@ -144,6 +202,7 @@ internal object DexCompiler {
             ?: CliD8DexBackend(androidSdkDir)
 
         val validClasspath = buildValidClasspath(classDirectories, classpathFiles)
+        val mergedKey = computeMergedKey(classes, minApi)
 
         if (!incremental || !backend.supportsIncrementalPerClass) {
             val t0 = System.nanoTime()
@@ -155,8 +214,10 @@ internal object DexCompiler {
                 workDir = workDir,
             )
             val compileMs = (System.nanoTime() - t0) / 1_000_000L
-            return DexCompileResult(
-                dexBytes = dexBytes,
+            return DexCompileWithDeltaResult(
+                fullDexBytes = dexBytes,
+                deltaOutput = null,
+                mergedKey = mergedKey,
                 stats = DexCompileStats(
                     strategy = "full-${backend.name}",
                     totalClasses = classes.size,
@@ -177,7 +238,77 @@ internal object DexCompiler {
             cacheDir = cacheDir,
             workDir = workDir,
             backend = backend,
+            mergedKey = mergedKey,
+            deltaBaseSnapshots = deltaBaseSnapshots,
+            maxDeltaClasses = maxDeltaClasses,
+            lazyFullMerge = lazyFullMerge,
         )
+    }
+
+    /**
+     * Merges all per-class intermediate DEX files currently stored in [cacheDir] into a complete
+     * full `payload.dex` (used on-demand when `DELTA_BASE_MISMATCH` triggers fallback or offline
+     * staged push needs a full payload).
+     */
+    fun materializeFullDexFromCache(
+        expectedClassSha256s: Map<String, String>,
+        minApi: Int,
+        cacheDir: File,
+        workDir: File,
+        androidSdkDir: File?,
+        backendOverride: DexBackend? = null,
+    ): ByteArray {
+        require(expectedClassSha256s.isNotEmpty()) {
+            "Cannot materialize full DEX from empty class snapshot"
+        }
+
+        val sortedClasses = expectedClassSha256s.entries.sortedBy { it.key }
+        val mergedKey = computeMergedKeyFromMap(sortedClasses, minApi)
+        val mergedFile = File(cacheDir, MERGED_FILE_NAME)
+        val index = loadDiskIndex(cacheDir, minApi)
+            ?: throw IllegalStateException(
+                "FlashFTC dex-cache index missing or minApi mismatch in ${cacheDir.absolutePath}; re-run flashDex."
+            )
+
+        if (index.mergedKey == mergedKey && mergedFile.isFile && mergedFile.length() > 0L) {
+            return mergedFile.readBytes()
+        }
+
+        val cacheKeyPath = runCatching { cacheDir.canonicalPath }.getOrElse { cacheDir.absolutePath }
+        val memCache = getOrResetMemoryCache(cacheKeyPath, minApi)
+
+        val mergeInputs = ArrayList<CachedDexInput>(sortedClasses.size)
+        for ((binaryName, expectedSha) in sortedClasses) {
+            val entry = index.entries[binaryName]
+                ?: throw IllegalStateException(
+                    "Missing cached intermediate DEX for '$binaryName' in ${cacheDir.absolutePath}; re-run flashDex."
+                )
+            if (entry.classSha256 != expectedSha) {
+                throw IllegalStateException(
+                    "Stale cached intermediate DEX for '$binaryName' in ${cacheDir.absolutePath}; re-run flashDex."
+                )
+            }
+            val diskFile = File(cacheDir, entry.dexFileName)
+            if (!diskFile.isFile) {
+                throw IllegalStateException(
+                    "Cached intermediate DEX file missing: ${diskFile.absolutePath}; re-run flashDex."
+                )
+            }
+            mergeInputs.add(cachedDexInputFor(binaryName, entry, diskFile, memCache))
+        }
+
+        val backend = backendOverride
+            ?: InProcessR8DexBackend.createIfAvailable()
+            ?: CliD8DexBackend(androidSdkDir)
+
+        val finalDexBytes = backend.mergeDexes(
+            dexInputs = mergeInputs,
+            minApi = minApi,
+            workDir = workDir,
+        )
+        writeFileAtomically(mergedFile, finalDexBytes)
+        saveDiskIndex(cacheDir, minApi, mergedKey, index.entries.values)
+        return finalDexBytes
     }
 
     fun compileToDexBytes(
@@ -210,10 +341,13 @@ internal object DexCompiler {
         cacheDir: File,
         workDir: File,
         backend: DexBackend,
-    ): DexCompileResult {
+        mergedKey: String,
+        deltaBaseSnapshots: Map<String, String>?,
+        maxDeltaClasses: Int,
+        lazyFullMerge: Boolean,
+    ): DexCompileWithDeltaResult {
         cacheDir.mkdirs()
         val cacheKeyPath = runCatching { cacheDir.canonicalPath }.getOrElse { cacheDir.absolutePath }
-        val mergedKey = computeMergedKey(classes, minApi)
         val mergedFile = File(cacheDir, MERGED_FILE_NAME)
 
         var index = loadDiskIndex(cacheDir, minApi)
@@ -224,23 +358,6 @@ internal object DexCompiler {
         }
 
         val memCache = getOrResetMemoryCache(cacheKeyPath, minApi)
-
-        // 0-change instant fast path: exact same class set, hashes, and minApi
-        if (index.mergedKey == mergedKey && mergedFile.isFile && mergedFile.length() > 0L) {
-            val existingMerged = mergedFile.readBytes()
-            return DexCompileResult(
-                dexBytes = existingMerged,
-                stats = DexCompileStats(
-                    strategy = "cache-hit",
-                    totalClasses = classes.size,
-                    compiledClasses = 0,
-                    cachedClasses = classes.size,
-                    removedClasses = 0,
-                    compileMs = 0L,
-                    mergeMs = 0L,
-                ),
-            )
-        }
 
         val currentByName = LinkedHashMap<String, ScannedClassInfo>(classes.size)
         for (cls in classes) {
@@ -257,7 +374,7 @@ internal object DexCompiler {
             removeMemoryEntry(memCache, removed)
         }
 
-        // Identify changed or missing classes
+        // Identify changed or missing classes relative to dex-cache
         var changedClasses = ArrayList<ScannedClassInfo>()
         for (cls in classes) {
             val cached = index.entries[cls.binaryName]
@@ -271,10 +388,12 @@ internal object DexCompiler {
         // If an interface changed or was removed at minApi < 24, invalidate all cached entries
         // so implementing/calling classes re-desugar cleanly. At minApi >= 24 (FTC default),
         // default/static interface methods are native on ART and need no cross-class invalidation.
+        var invalidatedForInterfaceDesugar = false
         if (minApi < 24 && (changedClasses.any { it.isInterface } || removedNames.isNotEmpty())) {
             clearCacheDirectory(cacheDir, cacheKeyPath)
             index = DiskCacheIndex(minApi = minApi, mergedKey = null, entries = LinkedHashMap())
             changedClasses = ArrayList(classes)
+            invalidatedForInterfaceDesugar = true
         }
 
         var compileMs = 0L
@@ -307,8 +426,10 @@ internal object DexCompiler {
                 )
                 val fullMs = (System.nanoTime() - tFull) / 1_000_000L
                 clearCacheDirectory(cacheDir, cacheKeyPath)
-                return DexCompileResult(
-                    dexBytes = fullBytes,
+                return DexCompileWithDeltaResult(
+                    fullDexBytes = fullBytes,
+                    deltaOutput = null,
+                    mergedKey = mergedKey,
                     stats = DexCompileStats(
                         strategy = "fallback-full-${backend.name}",
                         totalClasses = classes.size,
@@ -335,27 +456,69 @@ internal object DexCompiler {
             }
         }
 
+        // Compute optional compact delta DEX relative to the hub's last deployed class snapshot
+        val deltaOutput = buildDeltaOutputIfEligible(
+            classes = classes,
+            currentByName = currentByName,
+            deltaBaseSnapshots = deltaBaseSnapshots,
+            invalidatedForInterfaceDesugar = invalidatedForInterfaceDesugar,
+            minApi = minApi,
+            maxDeltaClasses = maxDeltaClasses,
+            index = index,
+            cacheDir = cacheDir,
+            memCache = memCache,
+            workDir = workDir,
+            backend = backend,
+        )
+
+        // Lazy fast path: when emitting a delta for flashDeploy, skip the expensive full N-class
+        // merge while persisting the up-to-date per-class dex-cache so flashDeploy can merge
+        // on-demand if DELTA_BASE_MISMATCH occurs.
+        if (deltaOutput != null && lazyFullMerge) {
+            saveDiskIndex(cacheDir, minApi, mergedKey = "", index.entries.values)
+            return DexCompileWithDeltaResult(
+                fullDexBytes = null,
+                deltaOutput = deltaOutput,
+                mergedKey = mergedKey,
+                stats = DexCompileStats(
+                    strategy = "delta-${backend.name}",
+                    totalClasses = classes.size,
+                    compiledClasses = changedClasses.size,
+                    cachedClasses = classes.size - changedClasses.size,
+                    removedClasses = removedNames.size,
+                    compileMs = compileMs,
+                    mergeMs = deltaOutput.mergeMs,
+                ),
+            )
+        }
+
+        // 0-change cache-hit for merged full DEX
+        if (changedClasses.isEmpty() && removedNames.isEmpty() &&
+            index.mergedKey == mergedKey && mergedFile.isFile && mergedFile.length() > 0L
+        ) {
+            val existingMerged = mergedFile.readBytes()
+            return DexCompileWithDeltaResult(
+                fullDexBytes = existingMerged,
+                deltaOutput = deltaOutput,
+                mergedKey = mergedKey,
+                stats = DexCompileStats(
+                    strategy = "cache-hit",
+                    totalClasses = classes.size,
+                    compiledClasses = 0,
+                    cachedClasses = classes.size,
+                    removedClasses = 0,
+                    compileMs = 0L,
+                    mergeMs = deltaOutput?.mergeMs ?: 0L,
+                ),
+            )
+        }
+
         // Assemble inputs in deterministic sorted order for fast desugar-free D8 merge
         val mergeInputs = ArrayList<CachedDexInput>(classes.size)
         for (cls in classes) {
             val entry = index.entries.getValue(cls.binaryName)
             val diskFile = File(cacheDir, entry.dexFileName)
-            mergeInputs.add(
-                CachedDexInput(
-                    binaryName = cls.binaryName,
-                    diskFile = diskFile,
-                    bytesProvider = {
-                        val mem = memCache.entries[cls.binaryName]
-                        if (mem != null && mem.classSha256 == entry.classSha256 && diskFile.isFile) {
-                            mem.dexBytes
-                        } else {
-                            val loaded = diskFile.readBytes()
-                            putMemoryEntry(memCache, cls.binaryName, entry.classSha256, loaded)
-                            loaded
-                        }
-                    },
-                )
-            )
+            mergeInputs.add(cachedDexInputFor(cls.binaryName, entry, diskFile, memCache))
         }
 
         val tMerge = System.nanoTime()
@@ -370,8 +533,10 @@ internal object DexCompiler {
         writeFileAtomically(mergedFile, finalDexBytes)
         saveDiskIndex(cacheDir, minApi, mergedKey, index.entries.values)
 
-        return DexCompileResult(
-            dexBytes = finalDexBytes,
+        return DexCompileWithDeltaResult(
+            fullDexBytes = finalDexBytes,
+            deltaOutput = deltaOutput,
+            mergedKey = mergedKey,
             stats = DexCompileStats(
                 strategy = "incremental-${backend.name}",
                 totalClasses = classes.size,
@@ -383,6 +548,80 @@ internal object DexCompiler {
             ),
         )
     }
+
+    private fun buildDeltaOutputIfEligible(
+        classes: List<ScannedClassInfo>,
+        currentByName: Map<String, ScannedClassInfo>,
+        deltaBaseSnapshots: Map<String, String>?,
+        invalidatedForInterfaceDesugar: Boolean,
+        minApi: Int,
+        maxDeltaClasses: Int,
+        index: DiskCacheIndex,
+        cacheDir: File,
+        memCache: MemoryDirCache,
+        workDir: File,
+        backend: DexBackend,
+    ): DeltaDexOutput? {
+        if (deltaBaseSnapshots == null || invalidatedForInterfaceDesugar) return null
+        // Any deleted or newly-pinned/excluded class requires a full DEX (overlays cannot remove classes)
+        if (deltaBaseSnapshots.keys.any { it !in currentByName }) return null
+
+        val changedSinceBase = classes.filter { cls ->
+            deltaBaseSnapshots[cls.binaryName] != cls.contentSha256
+        }
+        if (changedSinceBase.isEmpty() || changedSinceBase.size > maxDeltaClasses) return null
+        if (minApi < 24 && changedSinceBase.any { it.isInterface }) return null
+
+        val deltaInputs = ArrayList<CachedDexInput>(changedSinceBase.size)
+        for (cls in changedSinceBase) {
+            val entry = index.entries[cls.binaryName] ?: return null
+            val diskFile = File(cacheDir, entry.dexFileName)
+            if (!diskFile.isFile) return null
+            deltaInputs.add(cachedDexInputFor(cls.binaryName, entry, diskFile, memCache))
+        }
+
+        if (deltaInputs.size == 1) {
+            // Single changed class: skip merge completely (0 ms!) and emit its per-class intermediate DEX directly
+            return DeltaDexOutput(
+                dexBytes = deltaInputs[0].bytesProvider(),
+                changedClassNames = listOf(changedSinceBase[0].binaryName),
+                mergeMs = 0L,
+            )
+        }
+
+        val tDeltaMerge = System.nanoTime()
+        val mergedDeltaBytes = backend.mergeDexes(
+            dexInputs = deltaInputs,
+            minApi = minApi,
+            workDir = File(workDir, "delta-merge"),
+        )
+        val deltaMergeMs = (System.nanoTime() - tDeltaMerge) / 1_000_000L
+        return DeltaDexOutput(
+            dexBytes = mergedDeltaBytes,
+            changedClassNames = changedSinceBase.map { it.binaryName },
+            mergeMs = deltaMergeMs,
+        )
+    }
+
+    private fun cachedDexInputFor(
+        binaryName: String,
+        entry: DiskIndexEntry,
+        diskFile: File,
+        memCache: MemoryDirCache,
+    ): CachedDexInput = CachedDexInput(
+        binaryName = binaryName,
+        diskFile = diskFile,
+        bytesProvider = {
+            val mem = memCache.entries[binaryName]
+            if (mem != null && mem.classSha256 == entry.classSha256 && diskFile.isFile) {
+                mem.dexBytes
+            } else {
+                val loaded = diskFile.readBytes()
+                putMemoryEntry(memCache, binaryName, entry.classSha256, loaded)
+                loaded
+            }
+        },
+    )
 
     private fun buildValidClasspath(
         classDirectories: Collection<File>,
@@ -412,6 +651,15 @@ internal object DexCompiler {
         sb.append("minApi=").append(minApi).append('\n')
         for (cls in classes) {
             sb.append(cls.binaryName).append('=').append(cls.contentSha256).append('\n')
+        }
+        return FlashConstants.sha256Hex(sb.toString().toByteArray(Charsets.UTF_8))
+    }
+
+    private fun computeMergedKeyFromMap(sortedClasses: List<Map.Entry<String, String>>, minApi: Int): String {
+        val sb = StringBuilder(sortedClasses.size * 96 + 32)
+        sb.append("minApi=").append(minApi).append('\n')
+        for ((name, sha) in sortedClasses) {
+            sb.append(name).append('=').append(sha).append('\n')
         }
         return FlashConstants.sha256Hex(sb.toString().toByteArray(Charsets.UTF_8))
     }
@@ -571,15 +819,7 @@ internal object DexCompiler {
         val isWin = System.getProperty("os.name", "").lowercase().contains("win")
         val exeName = if (isWin) "d8.bat" else "d8"
 
-        val sdkDirs = listOfNotNull(
-            androidSdkDir,
-            System.getenv("ANDROID_HOME")?.let(::File),
-            System.getenv("ANDROID_SDK_ROOT")?.let(::File),
-            File(System.getProperty("user.home", ""), "Android/Sdk"),
-            File(System.getProperty("user.home", ""), "Library/Android/sdk"),
-        ).distinct()
-
-        for (sdk in sdkDirs) {
+        for (sdk in candidateAndroidSdkDirs(androidSdkDir)) {
             val buildTools = File(sdk, "build-tools")
             if (!buildTools.isDirectory) continue
             val versions = buildTools.listFiles { f -> f.isDirectory }
@@ -594,6 +834,48 @@ internal object DexCompiler {
         }
         return null
     }
+
+    /**
+     * Locates `d8.jar` (from Android SDK `build-tools/<latest>/lib/d8.jar`) or falls back to an
+     * R8 JAR already loaded on the Gradle buildscript classpath (`com.android.tools.r8.D8`).
+     */
+    internal fun findD8Jar(androidSdkDir: File?): File? {
+        for (sdk in candidateAndroidSdkDirs(androidSdkDir)) {
+            val buildTools = File(sdk, "build-tools")
+            if (!buildTools.isDirectory) continue
+            val versions = buildTools.listFiles { f -> f.isDirectory }
+                ?.sortedWith(compareByDescending<File> { versionKey(it.name) })
+                .orEmpty()
+            for (ver in versions) {
+                val candidate = File(ver, "lib/d8.jar")
+                if (candidate.isFile) {
+                    return candidate
+                }
+            }
+        }
+
+        val loaders = listOfNotNull(
+            Thread.currentThread().contextClassLoader,
+            DexCompiler::class.java.classLoader,
+        ).distinct()
+        for (loader in loaders) {
+            val jarFile = runCatching {
+                val d8Class = Class.forName("com.android.tools.r8.D8", false, loader)
+                val loc = d8Class.protectionDomain?.codeSource?.location ?: return@runCatching null
+                File(loc.toURI()).takeIf { it.isFile && it.name.endsWith(".jar", ignoreCase = true) }
+            }.getOrNull()
+            if (jarFile != null) return jarFile
+        }
+        return null
+    }
+
+    private fun candidateAndroidSdkDirs(androidSdkDir: File?): List<File> = listOfNotNull(
+        androidSdkDir,
+        System.getenv("ANDROID_HOME")?.let(::File),
+        System.getenv("ANDROID_SDK_ROOT")?.let(::File),
+        File(System.getProperty("user.home", ""), "Android/Sdk"),
+        File(System.getProperty("user.home", ""), "Library/Android/sdk"),
+    ).distinct()
 
     private fun versionKey(name: String): String {
         return name.split('.', '-').joinToString(".") { part ->

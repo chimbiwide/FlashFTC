@@ -1,6 +1,8 @@
 package com.flashftc.protocol
 
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
@@ -29,6 +31,78 @@ class FlashProtocolTest {
         val json = original.toJson()
         val parsed = FlashManifest.fromJson(json)
         assertEquals(original, parsed)
+        assertFalse(parsed.isDelta)
+        assertNull(parsed.deltaBaseGenerationId)
+        assertNull(parsed.deltaBaseSha256)
+        assertEquals(0, parsed.deltaDepth)
+        assertEquals(0, parsed.deltaClassCount)
+    }
+
+    @Test
+    fun `delta manifest and DELTA_BASE_MISMATCH round-trip and preserve legacy backward compatibility`() {
+        val deltaManifest = FlashManifest(
+            generationId = "gen-delta-2",
+            sha256 = FlashConstants.sha256Hex("delta dex bytes".toByteArray()),
+            dexSizeBytes = 6_412L,
+            classCount = 154,
+            buildTimestampMs = 1_765_000_005_000L,
+            hotReloadPackages = listOf("org.firstinspires.ftc.teamcode"),
+            pinnedClasses = listOf("org.firstinspires.ftc.teamcode.game.PoseStorage"),
+            opModeClasses = listOf("org.firstinspires.ftc.teamcode.teleOp.QualTeleRed"),
+            preIndexed = true,
+            deltaBaseGenerationId = "gen-delta-1",
+            deltaBaseSha256 = "0123456789abcdef",
+            deltaDepth = 2,
+            deltaClassCount = 3,
+        )
+
+        val json = deltaManifest.toJson()
+        val parsed = FlashManifest.fromJson(json)
+        assertEquals(deltaManifest, parsed)
+        assertTrue(parsed.isDelta)
+        assertEquals("gen-delta-1", parsed.deltaBaseGenerationId)
+        assertEquals("0123456789abcdef", parsed.deltaBaseSha256)
+        assertEquals(2, parsed.deltaDepth)
+        assertEquals(3, parsed.deltaClassCount)
+
+        // Legacy manifest JSON without any delta fields must parse cleanly with safe defaults
+        val legacyJson = """{"protocolVersion":1,"generationId":"legacy","sha256":"abcd","dexSizeBytes":128,"classCount":4,"buildTimestampMs":1,"hotReloadPackages":["org.firstinspires.ftc.teamcode"]}"""
+        val parsedLegacy = FlashManifest.fromJson(legacyJson)
+        assertFalse(parsedLegacy.isDelta)
+        assertNull(parsedLegacy.deltaBaseGenerationId)
+        assertNull(parsedLegacy.deltaBaseSha256)
+        assertEquals(0, parsedLegacy.deltaDepth)
+        assertEquals(0, parsedLegacy.deltaClassCount)
+
+        // Blank deltaBaseGenerationId / deltaBaseSha256 normalize cleanly to null
+        val blankDeltaJson = """{"protocolVersion":1,"generationId":"g1","sha256":"abcd","dexSizeBytes":128,"classCount":4,"buildTimestampMs":1,"hotReloadPackages":["org.firstinspires.ftc.teamcode"],"deltaBaseGenerationId":"","deltaBaseSha256":"   ","deltaDepth":0,"deltaClassCount":0}"""
+        val parsedBlank = FlashManifest.fromJson(blankDeltaJson)
+        assertFalse(parsedBlank.isDelta)
+        assertNull(parsedBlank.deltaBaseGenerationId)
+        assertNull(parsedBlank.deltaBaseSha256)
+
+        // DELTA_BASE_MISMATCH DeployResult round-trip
+        val mismatch = DeployResult(
+            status = DeployStatus.DELTA_BASE_MISMATCH,
+            message = "Active generation gen-0 does not match deltaBaseGenerationId gen-9",
+            generationId = "gen-0",
+            sha256 = "base0sha",
+            deltaDepth = 0,
+        )
+        val parsedMismatch = DeployResult.fromJson(mismatch.toJson())
+        assertEquals(mismatch, parsedMismatch)
+        assertEquals(DeployStatus.DELTA_BASE_MISMATCH, parsedMismatch.status)
+
+        // RuntimeStatus deltaDepth round-trip + legacy omission
+        val status = RuntimeStatus(
+            hotLoaded = true,
+            generationId = "gen-delta-2",
+            sha256 = deltaManifest.sha256,
+            deltaDepth = 2,
+        )
+        assertEquals(status, RuntimeStatus.fromJson(status.toJson()))
+        val legacyStatus = RuntimeStatus.fromJson("""{"hotLoaded":false}""")
+        assertEquals(0, legacyStatus.deltaDepth)
     }
 
     @Test

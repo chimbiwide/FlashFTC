@@ -25,8 +25,8 @@ import java.nio.charset.StandardCharsets
  * - Direct binary file transfer via ADB Sync protocol (`sync:SEND`)
  */
 class AdbProtocol(
-    private val host: String = "127.0.0.1",
-    private val port: Int = 5037,
+    val host: String = "127.0.0.1",
+    val port: Int = 5037,
     private val connectTimeoutMs: Int = 5_000,
     private val readTimeoutMs: Int = 30_000,
     private val explicitAdbPath: String? = null,
@@ -288,6 +288,7 @@ class AdbProtocol(
         val socket = Socket()
         try {
             socket.tcpNoDelay = true
+            runCatching { socket.keepAlive = true }
             runCatching { socket.sendBufferSize = SOCKET_BUFFER_BYTES }
             runCatching { socket.receiveBufferSize = SOCKET_BUFFER_BYTES }
             socket.connect(InetSocketAddress(host, port), connectTimeoutMs)

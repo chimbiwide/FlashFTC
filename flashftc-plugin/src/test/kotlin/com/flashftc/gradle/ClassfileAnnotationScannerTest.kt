@@ -228,11 +228,15 @@ class ClassfileAnnotationScannerTest {
 
     @Test
     fun `scans real Shogun-BioBuzz compiled classes when present`() {
-        val ktDir = File("/home/user/develop/FlashFTC/Shogun-BioBuzz/TeamCode/build/tmp/kotlin-classes/debug")
-        val jvDir = File("/home/user/develop/FlashFTC/Shogun-BioBuzz/TeamCode/build/intermediates/javac/debug/compileDebugJavaWithJavac/classes")
-        assumeTrue(ktDir.isDirectory && jvDir.isDirectory, "Shogun-BioBuzz compiled classes not present")
+        val repoRoot = listOf(
+            File("/home/user/develop/FlashFTC/Test-FTC-Repos/Shogun-BioBuzz"),
+            File("/home/user/develop/FlashFTC/Shogun-BioBuzz"),
+        ).firstOrNull { it.isDirectory }
+        val ktDir = repoRoot?.let { File(it, "TeamCode/build/tmp/kotlin-classes/debug") }
+        val jvDir = repoRoot?.let { File(it, "TeamCode/build/intermediates/javac/debug/compileDebugJavaWithJavac/classes") }
+        assumeTrue(ktDir != null && ktDir.isDirectory && jvDir != null && jvDir.isDirectory, "Shogun-BioBuzz compiled classes not present")
 
-        val files = (ktDir.walkTopDown() + jvDir.walkTopDown())
+        val files = (ktDir!!.walkTopDown() + jvDir!!.walkTopDown())
             .filter { it.isFile && it.name.endsWith(".class") }
             .toList()
         assumeTrue(files.isNotEmpty())

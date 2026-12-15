@@ -4,6 +4,7 @@ import com.qualcomm.robotcore.eventloop.opmode.OpMode
 import com.qualcomm.robotcore.eventloop.opmode.OpModeManagerImpl
 import com.qualcomm.robotcore.eventloop.opmode.OpModeManagerNotifier
 import com.qualcomm.robotcore.util.RobotLog
+import java.io.File
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
@@ -11,8 +12,19 @@ import java.util.concurrent.atomic.AtomicReference
 
 internal data class PendingSwap(
     val manifest: com.flashftc.protocol.FlashManifest,
-    val dexBytes: ByteArray,
-)
+    val dexLayers: List<ByteArray>,
+    val baseDexFiles: List<File> = emptyList(),
+    val deltaDepth: Int = 0,
+    val clearEpoch: Long = 0L,
+) {
+    fun toDeltaBaseState(): DeltaBaseState = DeltaBaseState(
+        generationId = manifest.generationId,
+        sha256 = manifest.sha256,
+        deltaDepth = deltaDepth,
+        dexFiles = baseDexFiles,
+        hasInMemoryStack = dexLayers.isNotEmpty(),
+    )
+}
 
 /**
  * Guards active user OpModes from mid-run disruption (matching Sloth's safe lifecycle queuing).
@@ -71,6 +83,14 @@ internal class LifecycleGuard(
     fun activeOpModeName(): String? = opModeManager?.activeOpModeName
 
     fun pendingGenerationId(): String? = pendingSwap.get()?.manifest?.generationId
+
+    fun peekPending(): PendingSwap? = pendingSwap.get()
+
+    fun pendingKeepArtifactNames(): Set<String> {
+        val pending = pendingSwap.get() ?: return emptySet()
+        if (pending.baseDexFiles.isEmpty()) return emptySet()
+        return pending.baseDexFiles.mapTo(HashSet(pending.baseDexFiles.size * 2)) { it.name }
+    }
 
     fun enqueue(swap: PendingSwap) {
         pendingSwap.set(swap)

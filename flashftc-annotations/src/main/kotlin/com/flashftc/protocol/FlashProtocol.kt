@@ -44,7 +44,14 @@ data class FlashManifest(
     val afterReloadClasses: List<String> = emptyList(),
     val hardwareClasses: List<String> = emptyList(),
     val preIndexed: Boolean = false,
+    val deltaBaseGenerationId: String? = null,
+    val deltaBaseSha256: String? = null,
+    val deltaDepth: Int = 0,
+    val deltaClassCount: Int = 0,
 ) {
+    val isDelta: Boolean
+        get() = !deltaBaseGenerationId.isNullOrBlank()
+
     fun toJson(): String = MiniJson.encodeObject(
         linkedMapOf(
             "protocolVersion" to protocolVersion,
@@ -63,6 +70,10 @@ data class FlashManifest(
             "afterReloadClasses" to afterReloadClasses,
             "hardwareClasses" to hardwareClasses,
             "preIndexed" to preIndexed,
+            "deltaBaseGenerationId" to deltaBaseGenerationId,
+            "deltaBaseSha256" to deltaBaseSha256,
+            "deltaDepth" to deltaDepth,
+            "deltaClassCount" to deltaClassCount,
         )
     )
 
@@ -86,6 +97,10 @@ data class FlashManifest(
                 afterReloadClasses = map.stringList("afterReloadClasses"),
                 hardwareClasses = map.stringList("hardwareClasses"),
                 preIndexed = map.booleanOrDefault("preIndexed", false),
+                deltaBaseGenerationId = map.nonBlankStringOrNull("deltaBaseGenerationId"),
+                deltaBaseSha256 = map.nonBlankStringOrNull("deltaBaseSha256"),
+                deltaDepth = map.intOrDefault("deltaDepth", 0),
+                deltaClassCount = map.intOrDefault("deltaClassCount", 0),
             )
         }
     }
@@ -96,6 +111,7 @@ enum class DeployStatus {
     QUEUED,
     UNCHANGED,
     CLEARED,
+    DELTA_BASE_MISMATCH,
     ERROR,
 }
 
@@ -139,6 +155,7 @@ data class DeployResult(
     val scanMs: Long = 0L,
     val swapMs: Long = 0L,
     val notifyMs: Long = 0L,
+    val deltaDepth: Int = 0,
 ) {
     fun toJson(): String = MiniJson.encodeObject(
         linkedMapOf(
@@ -155,6 +172,7 @@ data class DeployResult(
             "scanMs" to scanMs,
             "swapMs" to swapMs,
             "notifyMs" to notifyMs,
+            "deltaDepth" to deltaDepth,
         )
     )
 
@@ -181,6 +199,7 @@ data class DeployResult(
                 scanMs = map.longOrDefault("scanMs", 0L),
                 swapMs = map.longOrDefault("swapMs", 0L),
                 notifyMs = map.longOrDefault("notifyMs", 0L),
+                deltaDepth = map.intOrDefault("deltaDepth", 0),
             )
         }
     }
@@ -201,6 +220,7 @@ data class RuntimeStatus(
     val baseApkFingerprint: String? = null,
     val loadedOpModes: List<OpModeInfo> = emptyList(),
     val lastError: String? = null,
+    val deltaDepth: Int = 0,
 ) {
     fun toJson(): String = MiniJson.encodeObject(
         linkedMapOf(
@@ -218,6 +238,7 @@ data class RuntimeStatus(
             "baseApkFingerprint" to baseApkFingerprint,
             "loadedOpModes" to loadedOpModes.map { it.toMap() },
             "lastError" to lastError,
+            "deltaDepth" to deltaDepth,
         )
     )
 
@@ -243,12 +264,15 @@ data class RuntimeStatus(
                 baseApkFingerprint = map["baseApkFingerprint"] as? String,
                 loadedOpModes = rawOpModes,
                 lastError = map["lastError"] as? String,
+                deltaDepth = map.intOrDefault("deltaDepth", 0),
             )
         }
     }
 }
 
 private fun Map<String, Any?>.stringOrEmpty(key: String): String = this[key] as? String ?: ""
+private fun Map<String, Any?>.nonBlankStringOrNull(key: String): String? =
+    (this[key] as? String)?.takeIf { it.isNotBlank() }
 private fun Map<String, Any?>.stringOrDefault(key: String, default: String): String =
     this[key] as? String ?: default
 

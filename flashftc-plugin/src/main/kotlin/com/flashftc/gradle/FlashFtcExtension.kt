@@ -89,6 +89,15 @@ abstract class FlashFtcExtension @Inject constructor(objects: ObjectFactory) {
         .convention(true)
 
     /**
+     * Enables compact delta DEX fast-path payloads (`delta.dex` + `delta-manifest.json`) when
+     * only a small number of classes changed since the last deployed generation and no classes
+     * were deleted. Falls back automatically to a full merged DEX on `DELTA_BASE_MISMATCH`.
+     * Defaults to `true`.
+     */
+    val deltaDex: Property<Boolean> = objects.property(Boolean::class.java)
+        .convention(true)
+
+    /**
      * Stabilizes `:FtcRobotController`'s `APP_BUILD_TIME` BuildConfig field during flash-only
      * invocations (`flashDex`, `flashDeploy`, `flashLoad`, etc.) so `:FtcRobotController` stays
      * UP-TO-DATE instead of recompiling on every hot-reload due to `new Date()` in stock FTC
