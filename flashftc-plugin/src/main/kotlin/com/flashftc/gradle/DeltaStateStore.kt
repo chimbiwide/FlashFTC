@@ -80,6 +80,9 @@ internal data class BuildClassSnapshots(
     val beforeReloadClasses: List<String>,
     val afterReloadClasses: List<String>,
     val hardwareClasses: List<String>,
+    val panelsConfigClasses: List<String> = emptyList(),
+    val pedroTunerClasses: List<String> = emptyList(),
+    val ftcDashboardConfigClasses: List<String> = emptyList(),
     val classes: Map<String, String>,
 ) {
     fun toJson(): String = MiniJson.encodeObject(
@@ -98,6 +101,9 @@ internal data class BuildClassSnapshots(
             "beforeReloadClasses" to beforeReloadClasses,
             "afterReloadClasses" to afterReloadClasses,
             "hardwareClasses" to hardwareClasses,
+            "panelsConfigClasses" to panelsConfigClasses,
+            "pedroTunerClasses" to pedroTunerClasses,
+            "ftcDashboardConfigClasses" to ftcDashboardConfigClasses,
             "classes" to LinkedHashMap(classes.toSortedMap()),
         )
     )
@@ -127,6 +133,9 @@ internal data class BuildClassSnapshots(
                     beforeReloadClasses = stringList(map, "beforeReloadClasses"),
                     afterReloadClasses = stringList(map, "afterReloadClasses"),
                     hardwareClasses = stringList(map, "hardwareClasses"),
+                    panelsConfigClasses = stringList(map, "panelsConfigClasses"),
+                    pedroTunerClasses = stringList(map, "pedroTunerClasses"),
+                    ftcDashboardConfigClasses = stringList(map, "ftcDashboardConfigClasses"),
                     classes = classes,
                 )
             }.getOrNull()

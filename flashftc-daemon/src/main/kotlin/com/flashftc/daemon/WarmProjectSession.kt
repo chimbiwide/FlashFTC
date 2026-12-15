@@ -53,6 +53,8 @@ data class SessionDeployReport(
     val dexMs: Long = 0L,
     val transferMs: Long = 0L,
     val hubReloadMs: Long = 0L,
+    val dashboardRefreshMs: Long = 0L,
+    val refreshedDashboards: List<String> = emptyList(),
     val totalMs: Long = 0L,
     val error: String? = null,
     val errorCode: String? = null,
@@ -87,6 +89,8 @@ data class SessionDeployReport(
         "dexMs" to dexMs,
         "transferMs" to transferMs,
         "hubReloadMs" to hubReloadMs,
+        "dashboardRefreshMs" to dashboardRefreshMs,
+        "refreshedDashboards" to refreshedDashboards,
         "totalMs" to totalMs,
         "error" to error,
         "errorCode" to errorCode,
@@ -110,6 +114,8 @@ data class SessionDeployReport(
             "swapMs" to r.swapMs,
             "notifyMs" to r.notifyMs,
             "deltaDepth" to r.deltaDepth,
+            "dashboardRefreshMs" to r.dashboardRefreshMs,
+            "refreshedDashboards" to r.refreshedDashboards,
         )
     }
 }
@@ -495,6 +501,9 @@ class WarmProjectSession(
                     deltaBaseSha256 = baseTip?.sha256,
                     deltaDepth = if (baseTip != null) baseTip.deltaDepth + 1 else 0,
                     deltaClassCount = if (baseTip != null) deltaCount else 0,
+                    panelsConfigClasses = filterResult.panelsConfigClasses,
+                    pedroTunerClasses = filterResult.pedroTunerClasses,
+                    ftcDashboardConfigClasses = filterResult.ftcDashboardConfigClasses,
                 )
             }
 
@@ -645,6 +654,8 @@ class WarmProjectSession(
                 dexMs = dexMs,
                 transferMs = transferMs,
                 hubReloadMs = hubReloadMs,
+                dashboardRefreshMs = res.dashboardRefreshMs,
+                refreshedDashboards = res.refreshedDashboards,
                 totalMs = totalMs,
                 error = if (ok) null else res.message,
                 errorCode = if (ok) null else "DEPLOY_ERROR",

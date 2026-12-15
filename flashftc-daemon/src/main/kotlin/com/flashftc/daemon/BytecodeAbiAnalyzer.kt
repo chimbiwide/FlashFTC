@@ -45,6 +45,9 @@ data class AnalyzedClass(
     val hasBeforeReloadHook: Boolean,
     val hasAfterReloadHook: Boolean,
     val hasHardwareAnnotation: Boolean,
+    val isPanelsConfig: Boolean = false,
+    val hasPedroTuner: Boolean = false,
+    val isFtcDashboardConfig: Boolean = false,
 ) {
     /** Package prefix derived from [binaryName], or empty string for the default package. */
     val packageName: String
@@ -67,6 +70,9 @@ data class ClassFilterResult(
     val beforeReloadClasses: List<String>,
     val afterReloadClasses: List<String>,
     val hardwareClasses: List<String>,
+    val panelsConfigClasses: List<String> = emptyList(),
+    val pedroTunerClasses: List<String> = emptyList(),
+    val ftcDashboardConfigClasses: List<String> = emptyList(),
 )
 
 object BytecodeAbiAnalyzer {
@@ -81,6 +87,11 @@ object BytecodeAbiAnalyzer {
 
     private const val BEFORE_RELOAD_DESC = "Lcom/flashftc/annotations/OnBeforeHotReload;"
     private const val AFTER_RELOAD_DESC = "Lcom/flashftc/annotations/OnAfterHotReload;"
+
+    private const val PANELS_CONFIGURABLE_DESC = "Lcom/bylazar/configurables/annotations/Configurable;"
+    private const val PANELS_IGNORE_CONFIGURABLE_DESC = "Lcom/bylazar/configurables/annotations/IgnoreConfigurable;"
+    private const val PEDRO_TUNER_DESC = "Lcom/pedropathing/tuning/autotune/Tuner;"
+    private const val FTC_DASHBOARD_CONFIG_DESC = "Lcom/acmerobotics/dashboard/config/Config;"
 
     private val HARDWARE_ANNOTATION_DESCS = setOf(
         "Lcom/qualcomm/robotcore/hardware/configuration/annotations/I2cDeviceType;",
@@ -138,6 +149,10 @@ object BytecodeAbiAnalyzer {
         var hasBeforeReloadHook = false
         var hasAfterReloadHook = false
         var hasHardwareAnnotation = false
+        var hasPanelsConfigurable = false
+        var hasPanelsIgnoreConfigurable = false
+        var hasPedroTuner = false
+        var hasFtcDashboardConfig = false
 
         var kotlinMetadataKind = 0
         val kotlinD1 = ArrayList<String>()
@@ -206,6 +221,9 @@ object BytecodeAbiAnalyzer {
                         AUTONOMOUS_DESC -> hasAutonomous = true
                         DISABLED_DESC -> hasDisabled = true
                         in HARDWARE_ANNOTATION_DESCS -> hasHardwareAnnotation = true
+                        PANELS_CONFIGURABLE_DESC -> if (visible) hasPanelsConfigurable = true
+                        PANELS_IGNORE_CONFIGURABLE_DESC -> if (visible) hasPanelsIgnoreConfigurable = true
+                        FTC_DASHBOARD_CONFIG_DESC -> if (visible) hasFtcDashboardConfig = true
                     }
 
                     val annBuf = StringBuilder()
@@ -279,6 +297,7 @@ object BytecodeAbiAnalyzer {
                                     OPMODE_REGISTRAR_DESC -> hasOpModeRegistrar = true
                                     BEFORE_RELOAD_DESC -> hasBeforeReloadHook = true
                                     AFTER_RELOAD_DESC -> hasAfterReloadHook = true
+                                    PEDRO_TUNER_DESC -> if (visible) hasPedroTuner = true
                                 }
                             }
                             if (isPrivate) return null
@@ -388,6 +407,9 @@ object BytecodeAbiAnalyzer {
             hasBeforeReloadHook = hasBeforeReloadHook,
             hasAfterReloadHook = hasAfterReloadHook,
             hasHardwareAnnotation = hasHardwareAnnotation,
+            isPanelsConfig = hasPanelsConfigurable && !hasPanelsIgnoreConfigurable,
+            hasPedroTuner = hasPedroTuner,
+            isFtcDashboardConfig = hasFtcDashboardConfig && !hasDisabled,
         )
     }
 
@@ -468,6 +490,9 @@ object BytecodeAbiAnalyzer {
         val beforeReloadClasses = ArrayList<String>()
         val afterReloadClasses = ArrayList<String>()
         val hardwareClasses = ArrayList<String>()
+        val panelsConfigClasses = ArrayList<String>()
+        val pedroTunerClasses = ArrayList<String>()
+        val ftcDashboardConfigClasses = ArrayList<String>()
 
         for (cls in includedSorted) {
             if (cls.isOpModeCandidate) opModeClasses.add(cls.binaryName)
@@ -475,6 +500,9 @@ object BytecodeAbiAnalyzer {
             if (cls.hasBeforeReloadHook) beforeReloadClasses.add(cls.binaryName)
             if (cls.hasAfterReloadHook) afterReloadClasses.add(cls.binaryName)
             if (cls.hasHardwareAnnotation) hardwareClasses.add(cls.binaryName)
+            if (cls.isPanelsConfig) panelsConfigClasses.add(cls.binaryName)
+            if (cls.hasPedroTuner) pedroTunerClasses.add(cls.binaryName)
+            if (cls.isFtcDashboardConfig) ftcDashboardConfigClasses.add(cls.binaryName)
         }
 
         return ClassFilterResult(
@@ -486,6 +514,9 @@ object BytecodeAbiAnalyzer {
             beforeReloadClasses = beforeReloadClasses,
             afterReloadClasses = afterReloadClasses,
             hardwareClasses = hardwareClasses,
+            panelsConfigClasses = panelsConfigClasses,
+            pedroTunerClasses = pedroTunerClasses,
+            ftcDashboardConfigClasses = ftcDashboardConfigClasses,
         )
     }
 

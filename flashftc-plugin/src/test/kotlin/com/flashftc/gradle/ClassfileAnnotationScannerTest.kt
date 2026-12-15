@@ -255,12 +255,114 @@ class ClassfileAnnotationScannerTest {
         assertTrue(outcome.includedClasses.size >= 100, "Expected >=100 hot classes, got ${outcome.includedClasses.size}")
         assertTrue(outcome.opModeClasses.size in 8..30, "Expected ~12 OpModes, got ${outcome.opModeClasses}")
         assertTrue(outcome.opModeClasses.size < outcome.includedClasses.size / 4)
+        assertTrue(
+            "org.firstinspires.ftc.teamcode.pedro.Tuning" in outcome.pedroTunerClasses,
+            "Expected Shogun-BioBuzz pedro.Tuning to be pre-indexed, got ${outcome.pedroTunerClasses}",
+        )
+    }
+
+    @Test
+    fun `pre-indexes Panels Configurable, Pedro Tuner, and FTC Dashboard Config with exclusions`(@TempDir tmp: File) {
+        val classes = listOf(
+            // Panels @Configurable (included)
+            emitClass(
+                tmp,
+                "org/firstinspires/ftc/teamcode/dash/PanelsSettings",
+                classAnnotations = listOf(PANELS_CONFIGURABLE_DESC),
+            ),
+            // Panels @Configurable + @IgnoreConfigurable (MUST be excluded!)
+            emitClass(
+                tmp,
+                "org/firstinspires/ftc/teamcode/dash/IgnoredPanelsSettings",
+                classAnnotations = listOf(PANELS_CONFIGURABLE_DESC, PANELS_IGNORE_DESC),
+            ),
+            // Panels @Configurable + @Pinned (MUST be excluded!)
+            emitClass(
+                tmp,
+                "org/firstinspires/ftc/teamcode/dash/PinnedPanelsSettings",
+                pinned = true,
+                classAnnotations = listOf(PANELS_CONFIGURABLE_DESC),
+            ),
+            // Pedro @Tuner static method (included)
+            emitClass(
+                tmp,
+                "org/firstinspires/ftc/teamcode/pedro/Tuning",
+                methods = listOf(
+                    MethodSpec("mecanum", Opcodes.ACC_PUBLIC or Opcodes.ACC_STATIC, listOf(PEDRO_TUNER_DESC)),
+                ),
+            ),
+            // Pedro @Tuner non-runtime annotation (MUST be excluded!)
+            emitClass(
+                tmp,
+                "org/firstinspires/ftc/teamcode/pedro/InvisibleTuner",
+                methods = listOf(
+                    MethodSpec("hidden", Opcodes.ACC_PUBLIC or Opcodes.ACC_STATIC, listOf(PEDRO_TUNER_DESC), visible = false),
+                ),
+            ),
+            // FTC Dashboard @Config (included)
+            emitClass(
+                tmp,
+                "org/firstinspires/ftc/teamcode/dash/DriveConstants",
+                classAnnotations = listOf(FTC_DASHBOARD_CONFIG_DESC),
+            ),
+            // FTC Dashboard @Config + @Disabled (MUST be excluded!)
+            emitClass(
+                tmp,
+                "org/firstinspires/ftc/teamcode/dash/DisabledDashConfig",
+                classAnnotations = listOf(FTC_DASHBOARD_CONFIG_DESC, DISABLED_DESC),
+            ),
+            // Combined @TeleOp + @Config + @Configurable + @Tuner (included in ALL 4 lists!)
+            emitClass(
+                tmp,
+                "org/firstinspires/ftc/teamcode/dash/ComboOpMode",
+                classAnnotations = listOf(TELEOP_DESC, FTC_DASHBOARD_CONFIG_DESC, PANELS_CONFIGURABLE_DESC),
+                methods = listOf(
+                    MethodSpec("tunerFactory", Opcodes.ACC_PUBLIC or Opcodes.ACC_STATIC, listOf(PEDRO_TUNER_DESC)),
+                ),
+            ),
+            // Regular class with no dashboard annotations
+            emitClass(tmp, "org/firstinspires/ftc/teamcode/dash/PlainClass"),
+        )
+
+        val outcome = ClassfileAnnotationScanner.scanAndFilter(
+            classFiles = classes,
+            hotReloadPackages = listOf("org.firstinspires.ftc.teamcode"),
+            configuredPinnedClasses = emptySet(),
+            configuredPinnedPackages = emptyList(),
+        )
+
+        assertEquals(
+            listOf(
+                "org.firstinspires.ftc.teamcode.dash.ComboOpMode",
+                "org.firstinspires.ftc.teamcode.dash.PanelsSettings",
+            ),
+            outcome.panelsConfigClasses,
+        )
+        assertEquals(
+            listOf(
+                "org.firstinspires.ftc.teamcode.dash.ComboOpMode",
+                "org.firstinspires.ftc.teamcode.pedro.Tuning",
+            ),
+            outcome.pedroTunerClasses,
+        )
+        assertEquals(
+            listOf(
+                "org.firstinspires.ftc.teamcode.dash.ComboOpMode",
+                "org.firstinspires.ftc.teamcode.dash.DriveConstants",
+            ),
+            outcome.ftcDashboardConfigClasses,
+        )
+        assertEquals(
+            listOf("org.firstinspires.ftc.teamcode.dash.ComboOpMode"),
+            outcome.opModeClasses,
+        )
     }
 
     private data class MethodSpec(
         val name: String,
         val access: Int,
         val annotations: List<String>,
+        val visible: Boolean = true,
     )
 
     private fun emitClass(
@@ -291,7 +393,7 @@ class ClassfileAnnotationScannerTest {
         for (m in methods) {
             val mv = cw.visitMethod(m.access, m.name, "()V", null, null)
             for (ann in m.annotations) {
-                mv.visitAnnotation(ann, true).visitEnd()
+                mv.visitAnnotation(ann, m.visible).visitEnd()
             }
             if ((access and Opcodes.ACC_ABSTRACT) == 0 && (m.access and Opcodes.ACC_ABSTRACT) == 0) {
                 mv.visitCode()
@@ -316,5 +418,9 @@ class ClassfileAnnotationScannerTest {
         private const val BEFORE_DESC = "Lcom/flashftc/annotations/OnBeforeHotReload;"
         private const val AFTER_DESC = "Lcom/flashftc/annotations/OnAfterHotReload;"
         private const val HW_PKG = "Lcom/qualcomm/robotcore/hardware/configuration/annotations"
+        private const val PANELS_CONFIGURABLE_DESC = "Lcom/bylazar/configurables/annotations/Configurable;"
+        private const val PANELS_IGNORE_DESC = "Lcom/bylazar/configurables/annotations/IgnoreConfigurable;"
+        private const val PEDRO_TUNER_DESC = "Lcom/pedropathing/tuning/autotune/Tuner;"
+        private const val FTC_DASHBOARD_CONFIG_DESC = "Lcom/acmerobotics/dashboard/config/Config;"
     }
 }

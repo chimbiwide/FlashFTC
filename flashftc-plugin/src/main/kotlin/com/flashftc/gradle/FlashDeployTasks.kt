@@ -125,6 +125,9 @@ internal object FlashDeployExecutor {
                     afterReloadClasses = snapshots.afterReloadClasses,
                     hardwareClasses = snapshots.hardwareClasses,
                     preIndexed = true,
+                    panelsConfigClasses = snapshots.panelsConfigClasses,
+                    pedroTunerClasses = snapshots.pedroTunerClasses,
+                    ftcDashboardConfigClasses = snapshots.ftcDashboardConfigClasses,
                 )
                 DeltaStateStore.writeAtomically(dexFile, fullBytes)
                 DeltaStateStore.writeAtomically(manifestFile, fullManifest.toJson().toByteArray(Charsets.UTF_8))
@@ -193,6 +196,9 @@ internal object FlashDeployExecutor {
                             buildTimestampMs = System.currentTimeMillis(),
                             hotReloadPackages = snapshots.hotReloadPackages,
                             preIndexed = true,
+                            panelsConfigClasses = snapshots.panelsConfigClasses,
+                            pedroTunerClasses = snapshots.pedroTunerClasses,
+                            ftcDashboardConfigClasses = snapshots.ftcDashboardConfigClasses,
                         )
                     return DeployExecutionOutcome(
                         result = DeployResult(
@@ -477,9 +483,15 @@ abstract class FlashDeployTask : DefaultTask() {
         }
         val breakdown = if (
             result.dexWriteMs > 0L || result.classLoaderMs > 0L || result.scanMs > 0L ||
-            result.swapMs > 0L || result.notifyMs > 0L
+            result.swapMs > 0L || result.notifyMs > 0L || result.dashboardRefreshMs > 0L ||
+            result.refreshedDashboards.isNotEmpty()
         ) {
-            " [write=${result.dexWriteMs}ms, load=${result.classLoaderMs}ms, scan=${result.scanMs}ms, swap=${result.swapMs}ms, notify=${result.notifyMs}ms]"
+            val dashPart = if (result.dashboardRefreshMs > 0L || result.refreshedDashboards.isNotEmpty()) {
+                ", dash=${result.dashboardRefreshMs}ms"
+            } else {
+                ""
+            }
+            " [write=${result.dexWriteMs}ms, load=${result.classLoaderMs}ms, scan=${result.scanMs}ms, swap=${result.swapMs}ms, notify=${result.notifyMs}ms$dashPart]"
         } else {
             ""
         }
@@ -492,6 +504,11 @@ abstract class FlashDeployTask : DefaultTask() {
         )
         if (result.opModes.isNotEmpty()) {
             logger.lifecycle("   OpModes:  ${result.opModes.size} registered ($teleOpCount TeleOp, $autoCount Autonomous)")
+        }
+        if (result.refreshedDashboards.isNotEmpty()) {
+            logger.lifecycle(
+                "   Dashboards: dash ${result.dashboardRefreshMs}ms [${result.refreshedDashboards.joinToString(", ")}]"
+            )
         }
         logger.lifecycle(
             "   Timing:   transfer+swap ${outcome.roundTripMs}ms ($wireMode, on-hub ${result.reloadTimeMs}ms$breakdown) | deploy total ${totalMs}ms"
@@ -583,6 +600,9 @@ abstract class FlashStatusTask : DefaultTask() {
         logger.lifecycle("  Base APK:    fp=${status.baseApkFingerprint?.take(12) ?: "n/a"}")
         logger.lifecycle("  Hot-Loaded:  ${status.hotLoaded} (gen=${status.generationId ?: "base-apk"}, sha=${status.sha256?.take(12) ?: "-"}$deltaInfo)")
         logger.lifecycle("  OpMode:      active=${status.activeOpMode ?: "none"} (running=${status.opModeRunning}, pending=${status.pendingGenerationId ?: "none"})")
+        if (status.detectedDashboards.isNotEmpty()) {
+            logger.lifecycle("  Dashboards:  ${status.detectedDashboards.joinToString(", ")}")
+        }
         if (status.loadedOpModes.isNotEmpty()) {
             logger.lifecycle("  Loaded OpModes (${status.loadedOpModes.size}):")
             for (op in status.loadedOpModes) {

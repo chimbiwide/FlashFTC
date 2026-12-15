@@ -23,6 +23,9 @@ internal data class ScannedClassInfo(
     val hasBeforeReloadHook: Boolean,
     val hasAfterReloadHook: Boolean,
     val hasHardwareAnnotation: Boolean,
+    val isPanelsConfig: Boolean = false,
+    val hasPedroTuner: Boolean = false,
+    val isFtcDashboardConfig: Boolean = false,
 )
 
 internal data class ClassFilterOutcome(
@@ -34,6 +37,9 @@ internal data class ClassFilterOutcome(
     val beforeReloadClasses: List<String> = emptyList(),
     val afterReloadClasses: List<String> = emptyList(),
     val hardwareClasses: List<String> = emptyList(),
+    val panelsConfigClasses: List<String> = emptyList(),
+    val pedroTunerClasses: List<String> = emptyList(),
+    val ftcDashboardConfigClasses: List<String> = emptyList(),
 )
 
 /**
@@ -60,6 +66,11 @@ internal object ClassfileAnnotationScanner {
 
     private const val BEFORE_RELOAD_DESC = "Lcom/flashftc/annotations/OnBeforeHotReload;"
     private const val AFTER_RELOAD_DESC = "Lcom/flashftc/annotations/OnAfterHotReload;"
+
+    private const val PANELS_CONFIGURABLE_DESC = "Lcom/bylazar/configurables/annotations/Configurable;"
+    private const val PANELS_IGNORE_CONFIGURABLE_DESC = "Lcom/bylazar/configurables/annotations/IgnoreConfigurable;"
+    private const val PEDRO_TUNER_DESC = "Lcom/pedropathing/tuning/autotune/Tuner;"
+    private const val FTC_DASHBOARD_CONFIG_DESC = "Lcom/acmerobotics/dashboard/config/Config;"
 
     private val HARDWARE_ANNOTATION_DESCS = setOf(
         "Lcom/qualcomm/robotcore/hardware/configuration/annotations/I2cDeviceType;",
@@ -158,6 +169,9 @@ internal object ClassfileAnnotationScanner {
         val beforeReloadClasses = ArrayList<String>()
         val afterReloadClasses = ArrayList<String>()
         val hardwareClasses = ArrayList<String>()
+        val panelsConfigClasses = ArrayList<String>()
+        val pedroTunerClasses = ArrayList<String>()
+        val ftcDashboardConfigClasses = ArrayList<String>()
 
         for (cls in includedSorted) {
             if (cls.isOpModeCandidate) opModeClasses.add(cls.binaryName)
@@ -165,6 +179,9 @@ internal object ClassfileAnnotationScanner {
             if (cls.hasBeforeReloadHook) beforeReloadClasses.add(cls.binaryName)
             if (cls.hasAfterReloadHook) afterReloadClasses.add(cls.binaryName)
             if (cls.hasHardwareAnnotation) hardwareClasses.add(cls.binaryName)
+            if (cls.isPanelsConfig) panelsConfigClasses.add(cls.binaryName)
+            if (cls.hasPedroTuner) pedroTunerClasses.add(cls.binaryName)
+            if (cls.isFtcDashboardConfig) ftcDashboardConfigClasses.add(cls.binaryName)
         }
 
         return ClassFilterOutcome(
@@ -176,6 +193,9 @@ internal object ClassfileAnnotationScanner {
             beforeReloadClasses = beforeReloadClasses,
             afterReloadClasses = afterReloadClasses,
             hardwareClasses = hardwareClasses,
+            panelsConfigClasses = panelsConfigClasses,
+            pedroTunerClasses = pedroTunerClasses,
+            ftcDashboardConfigClasses = ftcDashboardConfigClasses,
         )
     }
 
@@ -221,6 +241,10 @@ internal object ClassfileAnnotationScanner {
             var hasBeforeReloadHook = false
             var hasAfterReloadHook = false
             var hasHardwareAnnotation = false
+            var hasPanelsConfigurable = false
+            var hasPanelsIgnoreConfigurable = false
+            var hasPedroTuner = false
+            var hasFtcDashboardConfig = false
 
             val methodVisitor = object : MethodVisitor(Opcodes.ASM9) {
                 override fun visitAnnotation(descriptor: String, visible: Boolean): AnnotationVisitor? {
@@ -228,6 +252,7 @@ internal object ClassfileAnnotationScanner {
                         OPMODE_REGISTRAR_DESC -> hasOpModeRegistrar = true
                         BEFORE_RELOAD_DESC -> hasBeforeReloadHook = true
                         AFTER_RELOAD_DESC -> hasAfterReloadHook = true
+                        PEDRO_TUNER_DESC -> if (visible) hasPedroTuner = true
                     }
                     return null
                 }
@@ -281,6 +306,18 @@ internal object ClassfileAnnotationScanner {
                                 hasHardwareAnnotation = true
                                 null
                             }
+                            PANELS_CONFIGURABLE_DESC -> {
+                                if (visible) hasPanelsConfigurable = true
+                                null
+                            }
+                            PANELS_IGNORE_CONFIGURABLE_DESC -> {
+                                if (visible) hasPanelsIgnoreConfigurable = true
+                                null
+                            }
+                            FTC_DASHBOARD_CONFIG_DESC -> {
+                                if (visible) hasFtcDashboardConfig = true
+                                null
+                            }
                             else -> null
                         }
                     }
@@ -320,6 +357,9 @@ internal object ClassfileAnnotationScanner {
                 hasBeforeReloadHook = hasBeforeReloadHook,
                 hasAfterReloadHook = hasAfterReloadHook,
                 hasHardwareAnnotation = hasHardwareAnnotation,
+                isPanelsConfig = hasPanelsConfigurable && !hasPanelsIgnoreConfigurable,
+                hasPedroTuner = hasPedroTuner,
+                isFtcDashboardConfig = hasFtcDashboardConfig && !hasDisabled,
             )
         } catch (_: Exception) {
             null

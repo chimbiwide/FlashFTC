@@ -279,4 +279,229 @@ class BytecodeAbiAnalyzerTest {
         assertTrue("org.firstinspires.ftc.teamcode.PinnedBase" in filtered.pinnedClassNames)
         assertTrue("org.firstinspires.ftc.teamcode.PinnedChild" in filtered.pinnedClassNames)
     }
+
+    @Test
+    fun `pre-indexes Panels, Pedro, and FTC Dashboard annotations and preserves ABI on non-final static field edits`(
+        @TempDir tmp: File,
+    ) {
+        val spec = testSpec(tmp)
+        val stubsDir = File(tmp, "dash-stubs")
+        val stubSources = listOf(
+            File(stubsDir, "com/bylazar/configurables/annotations/Configurable.java") to """
+                package com.bylazar.configurables.annotations;
+                import java.lang.annotation.*;
+                @Retention(RetentionPolicy.RUNTIME)
+                @Target(ElementType.TYPE)
+                public @interface Configurable {}
+            """.trimIndent(),
+            File(stubsDir, "com/bylazar/configurables/annotations/IgnoreConfigurable.java") to """
+                package com.bylazar.configurables.annotations;
+                import java.lang.annotation.*;
+                @Retention(RetentionPolicy.RUNTIME)
+                @Target({ElementType.TYPE, ElementType.FIELD})
+                public @interface IgnoreConfigurable {}
+            """.trimIndent(),
+            File(stubsDir, "com/pedropathing/tuning/autotune/Tuner.java") to """
+                package com.pedropathing.tuning.autotune;
+                import java.lang.annotation.*;
+                @Retention(RetentionPolicy.RUNTIME)
+                @Target(ElementType.METHOD)
+                public @interface Tuner { String name() default ""; }
+            """.trimIndent(),
+            File(stubsDir, "com/acmerobotics/dashboard/config/Config.java") to """
+                package com.acmerobotics.dashboard.config;
+                import java.lang.annotation.*;
+                @Retention(RetentionPolicy.RUNTIME)
+                @Target(ElementType.TYPE)
+                public @interface Config { String value() default ""; }
+            """.trimIndent(),
+            File(stubsDir, "com/qualcomm/robotcore/eventloop/opmode/Disabled.java") to """
+                package com.qualcomm.robotcore.eventloop.opmode;
+                import java.lang.annotation.*;
+                @Retention(RetentionPolicy.RUNTIME)
+                public @interface Disabled {}
+            """.trimIndent(),
+            File(stubsDir, "com/qualcomm/robotcore/eventloop/opmode/TeleOp.java") to """
+                package com.qualcomm.robotcore.eventloop.opmode;
+                import java.lang.annotation.*;
+                @Retention(RetentionPolicy.RUNTIME)
+                public @interface TeleOp { String name() default ""; }
+            """.trimIndent(),
+        ).map { (file, text) ->
+            file.parentFile.mkdirs()
+            file.writeText(text)
+            file
+        }
+
+        val stubClasses = File(tmp, "dash-stub-classes")
+        assertTrue(javaCompiler.compile(stubSources, stubClasses, emptyList(), spec).success)
+        val annotationsJar = File(com.flashftc.annotations.Pinned::class.java.protectionDomain.codeSource.location.toURI())
+        val cp = listOf(stubClasses, annotationsJar)
+
+        // 1. Java classes: @Config (non-final static field), @Config+@Disabled, @Tuner
+        val javaV1 = listOf(
+            File(tmp, "j1/org/firstinspires/ftc/teamcode/PidConfig.java") to """
+                package org.firstinspires.ftc.teamcode;
+                import com.acmerobotics.dashboard.config.Config;
+                @Config
+                public class PidConfig {
+                    public static double kP = 1.0;
+                    public static final double MAX_POWER = 0.8;
+                }
+            """.trimIndent(),
+            File(tmp, "j1/org/firstinspires/ftc/teamcode/DisabledConfig.java") to """
+                package org.firstinspires.ftc.teamcode;
+                import com.acmerobotics.dashboard.config.Config;
+                import com.qualcomm.robotcore.eventloop.opmode.Disabled;
+                @Config
+                @Disabled
+                public class DisabledConfig {
+                    public static double x = 1.0;
+                }
+            """.trimIndent(),
+            File(tmp, "j1/org/firstinspires/ftc/teamcode/PedroTuning.java") to """
+                package org.firstinspires.ftc.teamcode;
+                import com.pedropathing.tuning.autotune.Tuner;
+                public class PedroTuning {
+                    @Tuner(name = "Drive")
+                    public static Object drive() { return null; }
+                }
+            """.trimIndent(),
+        ).map { (f, t) -> f.parentFile.mkdirs(); f.writeText(t); f }
+
+        val javaOut1 = File(tmp, "jout1")
+        assertTrue(javaCompiler.compile(javaV1, javaOut1, cp, spec).success)
+
+        // 2. Kotlin classes: @Configurable object, @Configurable+@IgnoreConfigurable, @Configurable+@Pinned,
+        //    @TeleOp+@Config combo, and top-level @Tuner function (*Kt facade)
+        val ktSrc1 = File(tmp, "k1/DashClasses.kt").apply {
+            parentFile.mkdirs()
+            writeText(
+                """
+                package org.firstinspires.ftc.teamcode
+
+                import com.acmerobotics.dashboard.config.Config
+                import com.bylazar.configurables.annotations.Configurable
+                import com.bylazar.configurables.annotations.IgnoreConfigurable
+                import com.flashftc.annotations.Pinned
+                import com.pedropathing.tuning.autotune.Tuner
+                import com.qualcomm.robotcore.eventloop.opmode.TeleOp
+
+                @Configurable
+                object PanelsTuning {
+                    @JvmField var speed: Double = 1.0
+                }
+
+                @Configurable
+                @IgnoreConfigurable
+                object IgnoredPanelsTuning {
+                    @JvmField var speed: Double = 2.0
+                }
+
+                @Configurable
+                @Pinned
+                object PinnedPanelsTuning {
+                    @JvmField var speed: Double = 3.0
+                }
+
+                @TeleOp(name = "Combo")
+                @Config("ComboDash")
+                class ComboOpMode {
+                    companion object {
+                        @JvmField var gain: Double = 0.5
+                    }
+                }
+
+                @Tuner(name = "KtTopLevel")
+                fun topLevelTuner(): Any? = null
+                """.trimIndent()
+            )
+        }
+        val ktOut1 = File(tmp, "kout1")
+        val ktRes1 = kotlinCompiler.compile(listOf(ktSrc1), ktOut1, cp, spec = spec)
+        assertTrue(ktRes1.success, ktRes1.formattedErrors())
+
+        val analyzed1 = (javaOut1.walkTopDown() + ktOut1.walkTopDown())
+            .filter { it.isFile && it.name.endsWith(".class") }
+            .mapNotNull { BytecodeAbiAnalyzer.analyzeClassFile(it) }
+            .toList()
+
+        val filtered = BytecodeAbiAnalyzer.filterAndIndex(
+            allClasses = analyzed1,
+            hotReloadPackages = listOf("org.firstinspires.ftc.teamcode"),
+            configuredPinnedClasses = emptySet(),
+            configuredPinnedPackages = emptyList(),
+        )
+
+        assertEquals(listOf("org.firstinspires.ftc.teamcode.PanelsTuning"), filtered.panelsConfigClasses)
+        assertEquals(
+            listOf(
+                "org.firstinspires.ftc.teamcode.DashClassesKt",
+                "org.firstinspires.ftc.teamcode.PedroTuning",
+            ),
+            filtered.pedroTunerClasses,
+        )
+        assertEquals(
+            listOf(
+                "org.firstinspires.ftc.teamcode.ComboOpMode",
+                "org.firstinspires.ftc.teamcode.PidConfig",
+            ),
+            filtered.ftcDashboardConfigClasses,
+        )
+        assertEquals(listOf("org.firstinspires.ftc.teamcode.ComboOpMode"), filtered.opModeClasses)
+
+        // 3. Edit non-final Java static double kP (1.0 -> 2.5): contentSha256 changes, abiHash MUST stay identical!
+        val pidV1 = BytecodeAbiAnalyzer.analyzeClassFile(File(javaOut1, "org/firstinspires/ftc/teamcode/PidConfig.class"))!!
+        val pidSrc2 = File(tmp, "j2/org/firstinspires/ftc/teamcode/PidConfig.java").apply {
+            parentFile.mkdirs()
+            writeText(
+                """
+                package org.firstinspires.ftc.teamcode;
+                import com.acmerobotics.dashboard.config.Config;
+                @Config
+                public class PidConfig {
+                    public static double kP = 2.5;
+                    public static final double MAX_POWER = 0.8;
+                }
+                """.trimIndent()
+            )
+        }
+        val javaOut2 = File(tmp, "jout2")
+        assertTrue(javaCompiler.compile(listOf(pidSrc2), javaOut2, cp, spec).success)
+        val pidV2 = BytecodeAbiAnalyzer.analyzeClassFile(File(javaOut2, "org/firstinspires/ftc/teamcode/PidConfig.class"))!!
+        assertNotEquals(pidV1.contentSha256, pidV2.contentSha256)
+        assertEquals(pidV1.abiHash, pidV2.abiHash, "Non-final @Config static double edit must preserve ABI hash")
+
+        // 4. Edit static final constant MAX_POWER (0.8 -> 0.9): abiHash MUST change so callers widen!
+        val pidSrc3 = File(tmp, "j3/org/firstinspires/ftc/teamcode/PidConfig.java").apply {
+            parentFile.mkdirs()
+            writeText(
+                """
+                package org.firstinspires.ftc.teamcode;
+                import com.acmerobotics.dashboard.config.Config;
+                @Config
+                public class PidConfig {
+                    public static double kP = 2.5;
+                    public static final double MAX_POWER = 0.9;
+                }
+                """.trimIndent()
+            )
+        }
+        val javaOut3 = File(tmp, "jout3")
+        assertTrue(javaCompiler.compile(listOf(pidSrc3), javaOut3, cp, spec).success)
+        val pidV3 = BytecodeAbiAnalyzer.analyzeClassFile(File(javaOut3, "org/firstinspires/ftc/teamcode/PidConfig.class"))!!
+        assertNotEquals(pidV2.abiHash, pidV3.abiHash, "static final constant edit must alter ABI hash")
+
+        // 5. Edit non-const Kotlin @Configurable @JvmField var speed (1.0 -> 3.5): contentSha256 changes, abiHash preserved!
+        val panelsV1 = BytecodeAbiAnalyzer.analyzeClassFile(File(ktOut1, "org/firstinspires/ftc/teamcode/PanelsTuning.class"))!!
+        val ktSrc2 = File(tmp, "k2/DashClasses.kt").apply {
+            parentFile.mkdirs()
+            writeText(ktSrc1.readText().replace("var speed: Double = 1.0", "var speed: Double = 3.5"))
+        }
+        val ktOut2 = File(tmp, "kout2")
+        assertTrue(kotlinCompiler.compile(listOf(ktSrc2), ktOut2, cp, spec = spec).success)
+        val panelsV2 = BytecodeAbiAnalyzer.analyzeClassFile(File(ktOut2, "org/firstinspires/ftc/teamcode/PanelsTuning.class"))!!
+        assertNotEquals(panelsV1.contentSha256, panelsV2.contentSha256)
+        assertEquals(panelsV1.abiHash, panelsV2.abiHash, "Non-const @Configurable var edit must preserve ABI hash")
+    }
 }

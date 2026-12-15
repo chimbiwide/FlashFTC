@@ -160,6 +160,9 @@ private fun cmdStatus(parsed: ParsedArgs) {
     println("Base APK:     fp=${status.baseApkFingerprint?.take(12) ?: "n/a"}")
     println("Hot-Loaded:   ${status.hotLoaded} (gen=${status.generationId ?: "base-apk"}, sha=${status.sha256?.take(12) ?: "-"})")
     println("OpMode:       active=${status.activeOpMode ?: "none"} (running=${status.opModeRunning}, pending=${status.pendingGenerationId ?: "none"})")
+    if (status.detectedDashboards.isNotEmpty()) {
+        println("Dashboards:   ${status.detectedDashboards.joinToString(", ")}")
+    }
     if (status.loadedOpModes.isNotEmpty()) {
         println("Loaded OpModes (${status.loadedOpModes.size}):")
         for (op in status.loadedOpModes) {
@@ -623,13 +626,24 @@ internal fun formatLatencyRow(label: String, stats: LatencyStats): String =
         stats.avgMs,
     )
 
+internal fun formatDashboardRefreshSummary(result: DeployResult): String? {
+    if (result.refreshedDashboards.isEmpty() && result.dashboardRefreshMs <= 0L) return null
+    return if (result.refreshedDashboards.isNotEmpty()) {
+        "dash ${result.dashboardRefreshMs}ms [${result.refreshedDashboards.joinToString(", ")}]"
+    } else {
+        "dash ${result.dashboardRefreshMs}ms"
+    }
+}
+
 internal fun formatOnHubTimingLine(result: DeployResult, roundTripMs: Long): String? {
     val hasGranular = result.dexWriteMs > 0L ||
         result.classLoaderMs > 0L ||
         result.scanMs > 0L ||
         result.swapMs > 0L ||
-        result.notifyMs > 0L
-    if (!hasGranular && result.reloadTimeMs <= 0L) return null
+        result.notifyMs > 0L ||
+        result.dashboardRefreshMs > 0L
+    val dashSummary = formatDashboardRefreshSummary(result)
+    if (!hasGranular && result.reloadTimeMs <= 0L && dashSummary == null) return null
 
     val transportMs = (roundTripMs - result.reloadTimeMs).coerceAtLeast(0L)
     return buildString {
@@ -640,7 +654,13 @@ internal fun formatOnHubTimingLine(result: DeployResult, roundTripMs: Long): Str
             append("ms, scan=").append(result.scanMs)
             append("ms, swap=").append(result.swapMs)
             append("ms, notify=").append(result.notifyMs)
+            if (result.dashboardRefreshMs > 0L || result.refreshedDashboards.isNotEmpty()) {
+                append("ms, dash=").append(result.dashboardRefreshMs)
+            }
             append("ms]")
+        }
+        if (dashSummary != null) {
+            append(" | ").append(dashSummary)
         }
         append(" | transport ").append(transportMs).append("ms")
     }

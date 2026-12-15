@@ -55,5 +55,30 @@ class FlashFtcCliTest {
     fun `formatOnHubTimingLine returns null when all timings are zero`() {
         val res = DeployResult(status = DeployStatus.UNCHANGED, message = "Unchanged")
         assertNull(formatOnHubTimingLine(res, roundTripMs = 12L))
+        assertNull(formatDashboardRefreshSummary(res))
+    }
+
+    @Test
+    fun `formatOnHubTimingLine and formatDashboardRefreshSummary include dashboard telemetry when present`() {
+        val res = DeployResult(
+            status = DeployStatus.APPLIED,
+            message = "Applied",
+            reloadTimeMs = 45L,
+            dexWriteMs = 6L,
+            classLoaderMs = 12L,
+            scanMs = 15L,
+            swapMs = 5L,
+            notifyMs = 3L,
+            dashboardRefreshMs = 4L,
+            refreshedDashboards = listOf("Panels(3)", "Pedro(4)", "FtcDashboard(2)"),
+        )
+        assertEquals(
+            "dash 4ms [Panels(3), Pedro(4), FtcDashboard(2)]",
+            formatDashboardRefreshSummary(res),
+        )
+        val line = formatOnHubTimingLine(res, roundTripMs = 60L)
+        assertNotNull(line)
+        assertTrue(line!!.contains("dash=4ms"))
+        assertTrue(line.contains("dash 4ms [Panels(3), Pedro(4), FtcDashboard(2)]"))
     }
 }

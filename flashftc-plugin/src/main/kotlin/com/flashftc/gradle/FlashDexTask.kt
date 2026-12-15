@@ -185,6 +185,9 @@ abstract class FlashDexTask : DefaultTask() {
                 deltaBaseSha256 = eligibleDeltaState.baseSha256,
                 deltaDepth = deltaDepth,
                 deltaClassCount = deltaOutput.changedClassNames.size,
+                panelsConfigClasses = outcome.panelsConfigClasses,
+                pedroTunerClasses = outcome.pedroTunerClasses,
+                ftcDashboardConfigClasses = outcome.ftcDashboardConfigClasses,
             )
             DeltaStateStore.writeAtomically(
                 File(outDir, DeltaStateStore.DELTA_DEX_FILE_NAME),
@@ -227,7 +230,10 @@ abstract class FlashDexTask : DefaultTask() {
                 existingManifest.registrarClasses == outcome.registrarClasses &&
                 existingManifest.beforeReloadClasses == outcome.beforeReloadClasses &&
                 existingManifest.afterReloadClasses == outcome.afterReloadClasses &&
-                existingManifest.hardwareClasses == outcome.hardwareClasses
+                existingManifest.hardwareClasses == outcome.hardwareClasses &&
+                existingManifest.panelsConfigClasses == outcome.panelsConfigClasses &&
+                existingManifest.pedroTunerClasses == outcome.pedroTunerClasses &&
+                existingManifest.ftcDashboardConfigClasses == outcome.ftcDashboardConfigClasses
 
             if (!manifestUnchanged) {
                 val generationId = "gen-${nowMs}-${sha256.take(8)}"
@@ -247,6 +253,9 @@ abstract class FlashDexTask : DefaultTask() {
                     afterReloadClasses = outcome.afterReloadClasses,
                     hardwareClasses = outcome.hardwareClasses,
                     preIndexed = true,
+                    panelsConfigClasses = outcome.panelsConfigClasses,
+                    pedroTunerClasses = outcome.pedroTunerClasses,
+                    ftcDashboardConfigClasses = outcome.ftcDashboardConfigClasses,
                 )
                 DeltaStateStore.writeAtomically(outDexFile, fullDexBytes)
                 DeltaStateStore.writeAtomically(outManifestFile, manifest.toJson().toByteArray(Charsets.UTF_8))
@@ -277,6 +286,9 @@ abstract class FlashDexTask : DefaultTask() {
                 beforeReloadClasses = outcome.beforeReloadClasses,
                 afterReloadClasses = outcome.afterReloadClasses,
                 hardwareClasses = outcome.hardwareClasses,
+                panelsConfigClasses = outcome.panelsConfigClasses,
+                pedroTunerClasses = outcome.pedroTunerClasses,
+                ftcDashboardConfigClasses = outcome.ftcDashboardConfigClasses,
                 classes = classMap,
             ),
         )

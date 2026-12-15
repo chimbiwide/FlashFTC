@@ -45,6 +45,8 @@ class WarmProjectSessionTest {
         var activeOpModes: List<OpModeInfo> = emptyList()
         var failNextTransfer: Boolean = false
         var simulateClearBeforeNext: Boolean = false
+        var nextDashboardRefreshMs: Long = 0L
+        var nextRefreshedDashboards: List<String> = emptyList()
 
         override fun resolveDevice(config: ConnectionConfig): AdbDevice = device
 
@@ -123,6 +125,8 @@ class WarmProjectSessionTest {
                 reloadTimeMs = 12L,
                 opModes = activeOpModes,
                 deltaDepth = appliedManifest.deltaDepth,
+                dashboardRefreshMs = nextDashboardRefreshMs,
+                refreshedDashboards = nextRefreshedDashboards,
             )
             return TransportDeployOutcome(
                 result = result,
@@ -869,5 +873,202 @@ class WarmProjectSessionTest {
             setOf("org.firstinspires.ftc.teamcode.FlatOp"),
             DexClassNameReader.readClassNames(transport.received.last().dexBytes).toSet(),
         )
+    }
+
+    @Test
+    fun `emits complete dashboard class lists on full and delta deploys, handles non-final Config edits via delta, compacts on delete, and surfaces dashboard telemetry`(
+        @TempDir tmp: File,
+    ) {
+        val stubsSrc = File(tmp, "eco-stubs/src")
+        val stubFiles = listOf(
+            File(stubsSrc, "com/qualcomm/robotcore/eventloop/opmode/TeleOp.java") to """
+                package com.qualcomm.robotcore.eventloop.opmode;
+                import java.lang.annotation.*;
+                @Retention(RetentionPolicy.RUNTIME)
+                public @interface TeleOp { String name() default ""; }
+            """.trimIndent(),
+            File(stubsSrc, "com/bylazar/configurables/annotations/Configurable.java") to """
+                package com.bylazar.configurables.annotations;
+                import java.lang.annotation.*;
+                @Retention(RetentionPolicy.RUNTIME)
+                @Target(ElementType.TYPE)
+                public @interface Configurable {}
+            """.trimIndent(),
+            File(stubsSrc, "com/pedropathing/tuning/autotune/Tuner.java") to """
+                package com.pedropathing.tuning.autotune;
+                import java.lang.annotation.*;
+                @Retention(RetentionPolicy.RUNTIME)
+                @Target(ElementType.METHOD)
+                public @interface Tuner { String name() default ""; }
+            """.trimIndent(),
+            File(stubsSrc, "com/acmerobotics/dashboard/config/Config.java") to """
+                package com.acmerobotics.dashboard.config;
+                import java.lang.annotation.*;
+                @Retention(RetentionPolicy.RUNTIME)
+                @Target(ElementType.TYPE)
+                public @interface Config { String value() default ""; }
+            """.trimIndent(),
+        ).map { (f, text) -> f.parentFile.mkdirs(); f.writeText(text); f }
+
+        val stubsOut = File(tmp, "eco-stubs/classes")
+        val tmpSpec = ProjectSpec(
+            rootProjectDir = tmp.absolutePath,
+            projectDir = tmp.absolutePath,
+            kotlinClassesDir = "",
+            javaClassesDir = "",
+            dexCacheDir = "",
+            payloadDir = "",
+        )
+        assertTrue(javaCompiler.compile(stubFiles, stubsOut, emptyList(), tmpSpec).success)
+
+        val teamCode = File(tmp, "TeamCode")
+        val srcRoot = File(teamCode, "src/main/java")
+        val pkgDir = File(srcRoot, "org/firstinspires/ftc/teamcode").apply { mkdirs() }
+
+        val opFile = File(pkgDir, "MainDrive.kt").apply {
+            writeText(
+                """
+                package org.firstinspires.ftc.teamcode
+                import com.qualcomm.robotcore.eventloop.opmode.TeleOp
+                @TeleOp(name = "Main Drive")
+                class MainDrive { fun speed(): Double = DriveConfig.kP }
+                """.trimIndent()
+            )
+        }
+        File(pkgDir, "PanelsSettings.kt").apply {
+            writeText(
+                """
+                package org.firstinspires.ftc.teamcode
+                import com.bylazar.configurables.annotations.Configurable
+                @Configurable
+                object PanelsSettings { @JvmField var power: Double = 0.7 }
+                """.trimIndent()
+            )
+        }
+        val driveConfig = File(pkgDir, "DriveConfig.java").apply {
+            writeText(
+                """
+                package org.firstinspires.ftc.teamcode;
+                import com.acmerobotics.dashboard.config.Config;
+                @Config
+                public class DriveConfig {
+                    public static double kP = 1.0;
+                }
+                """.trimIndent()
+            )
+        }
+        File(pkgDir, "PedroTuning.java").apply {
+            writeText(
+                """
+                package org.firstinspires.ftc.teamcode;
+                import com.pedropathing.tuning.autotune.Tuner;
+                public class PedroTuning {
+                    @Tuner(name = "Mecanum")
+                    public static Object mecanum() { return null; }
+                }
+                """.trimIndent()
+            )
+        }
+
+        val specFile = writeSpec(teamCode, stubsOut, listOf(srcRoot), listOf(srcRoot))
+        val transport = FakeHubTransport().apply {
+            nextDashboardRefreshMs = 4L
+            nextRefreshedDashboards = listOf("Panels(1)", "Pedro(1)", "FtcDashboard(1)")
+        }
+        val session = WarmProjectSession(specFile, kotlinCompiler, javaCompiler, dexEngine, transport)
+
+        // 1. Initial full deploy emits all 3 dashboard class lists and surfaces refresh telemetry
+        val r1 = session.deploy(DeployRequestOptions())
+        assertTrue(r1.ok, r1.errorDetails)
+        assertFalse(r1.isDelta)
+        assertEquals(4L, r1.dashboardRefreshMs)
+        assertEquals(listOf("Panels(1)", "Pedro(1)", "FtcDashboard(1)"), r1.refreshedDashboards)
+        val respMap1 = r1.toResponseMap()
+        assertEquals(4L, respMap1["dashboardRefreshMs"])
+        assertEquals(listOf("Panels(1)", "Pedro(1)", "FtcDashboard(1)"), respMap1["refreshedDashboards"])
+        val m1 = transport.received.last().manifest
+        assertEquals(listOf("org.firstinspires.ftc.teamcode.PanelsSettings"), m1.panelsConfigClasses)
+        assertEquals(listOf("org.firstinspires.ftc.teamcode.PedroTuning"), m1.pedroTunerClasses)
+        assertEquals(listOf("org.firstinspires.ftc.teamcode.DriveConfig"), m1.ftcDashboardConfigClasses)
+
+        // 2. Edit non-final public static double kP in @Config -> fast incremental-java + 1-class DELTA DEX,
+        //    with COMPLETE dashboard sets preserved!
+        driveConfig.writeText(
+            """
+            package org.firstinspires.ftc.teamcode;
+            import com.acmerobotics.dashboard.config.Config;
+            @Config
+            public class DriveConfig {
+                public static double kP = 2.25;
+            }
+            """.trimIndent()
+        )
+        val r2 = session.deploy(DeployRequestOptions())
+        assertTrue(r2.ok, r2.errorDetails)
+        assertEquals("incremental-java", r2.compileStrategy)
+        assertTrue(r2.isDelta)
+        assertEquals(1, r2.deltaDepth)
+        assertEquals(1, r2.changedClasses)
+        val m2 = transport.received.last().manifest
+        assertEquals(listOf("org.firstinspires.ftc.teamcode.PanelsSettings"), m2.panelsConfigClasses)
+        assertEquals(listOf("org.firstinspires.ftc.teamcode.PedroTuning"), m2.pedroTunerClasses)
+        assertEquals(listOf("org.firstinspires.ftc.teamcode.DriveConfig"), m2.ftcDashboardConfigClasses)
+
+        // 3. Edit unrelated OpMode -> DELTA DEX still carries COMPLETE dashboard sets!
+        opFile.writeText(
+            """
+            package org.firstinspires.ftc.teamcode
+            import com.qualcomm.robotcore.eventloop.opmode.TeleOp
+            @TeleOp(name = "Main Drive")
+            class MainDrive { fun speed(): Double = DriveConfig.kP * 2.0 }
+            """.trimIndent()
+        )
+        val r3 = session.deploy(DeployRequestOptions())
+        assertTrue(r3.ok, r3.errorDetails)
+        assertTrue(r3.isDelta)
+        assertEquals(2, r3.deltaDepth)
+        val m3 = transport.received.last().manifest
+        assertEquals(listOf("org.firstinspires.ftc.teamcode.PanelsSettings"), m3.panelsConfigClasses)
+        assertEquals(listOf("org.firstinspires.ftc.teamcode.PedroTuning"), m3.pedroTunerClasses)
+        assertEquals(listOf("org.firstinspires.ftc.teamcode.DriveConfig"), m3.ftcDashboardConfigClasses)
+
+        // 4. Add brand-new @Config class -> fast incremental-java + DELTA DEX with updated active set!
+        val probeConfig = File(pkgDir, "FlashDashProbe.java").apply {
+            writeText(
+                """
+                package org.firstinspires.ftc.teamcode;
+                import com.acmerobotics.dashboard.config.Config;
+                @Config
+                public class FlashDashProbe {
+                    public static double kD = 0.05;
+                }
+                """.trimIndent()
+            )
+        }
+        val r4 = session.deploy(DeployRequestOptions())
+        assertTrue(r4.ok, r4.errorDetails)
+        assertEquals("incremental-java", r4.compileStrategy)
+        assertTrue(r4.isDelta)
+        assertEquals(3, r4.deltaDepth)
+        val m4 = transport.received.last().manifest
+        assertEquals(
+            listOf(
+                "org.firstinspires.ftc.teamcode.DriveConfig",
+                "org.firstinspires.ftc.teamcode.FlashDashProbe",
+            ),
+            m4.ftcDashboardConfigClasses,
+        )
+
+        // 5. Delete FlashDashProbe.java -> compacts to FULL DEX and removes it from manifest!
+        assertTrue(probeConfig.delete())
+        val r5 = session.deploy(DeployRequestOptions())
+        assertTrue(r5.ok, r5.errorDetails)
+        assertEquals("full-deleted", r5.compileStrategy)
+        assertFalse(r5.isDelta, "Deleting a dashboard class must compact to a Full DEX")
+        assertEquals(0, r5.deltaDepth)
+        val m5 = transport.received.last().manifest
+        assertEquals(listOf("org.firstinspires.ftc.teamcode.DriveConfig"), m5.ftcDashboardConfigClasses)
+        assertEquals(listOf("org.firstinspires.ftc.teamcode.PanelsSettings"), m5.panelsConfigClasses)
+        assertEquals(listOf("org.firstinspires.ftc.teamcode.PedroTuning"), m5.pedroTunerClasses)
     }
 }

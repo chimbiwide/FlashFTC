@@ -62,6 +62,8 @@ class DaemonServerIpcTest {
                 sha256 = manifest.sha256,
                 reloadTimeMs = 15L,
                 deltaDepth = manifest.deltaDepth,
+                dashboardRefreshMs = 3L,
+                refreshedDashboards = listOf("Panels(2)", "Pedro(4)"),
             )
             return TransportDeployOutcome(
                 result = res,
@@ -220,6 +222,12 @@ class DaemonServerIpcTest {
             assertTrue(transport.lastForceStop, "forceStop=false in request must preserve spec forceStopActiveOpMode=true")
             assertTrue((d1["dexBytes"] as Number).toInt() > 0)
             assertTrue(d1["deployResult"] is Map<*, *>)
+            assertEquals(3L, (d1["dashboardRefreshMs"] as Number).toLong())
+            assertEquals(listOf("Panels(2)", "Pedro(4)"), d1["refreshedDashboards"])
+            @Suppress("UNCHECKED_CAST")
+            val dr1 = d1["deployResult"] as Map<String, Any?>
+            assertEquals(3L, (dr1["dashboardRefreshMs"] as Number).toLong())
+            assertEquals(listOf("Panels(2)", "Pedro(4)"), dr1["refreshedDashboards"])
 
             // Edit AutoDrive.kt body -> IPC delta deploy!
             ktFile.writeText(

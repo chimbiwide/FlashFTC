@@ -220,8 +220,18 @@ class DeltaDexAndSpecTest {
         val cacheDir = File(payloadDir, "dex-cache")
         val workDir = File(payloadDir, "work")
 
-        val fA = emitClass(classesDir, "org/firstinspires/ftc/teamcode/AlphaOp", intConst = 1)
-        val fB = emitClass(classesDir, "org/firstinspires/ftc/teamcode/Helper", intConst = 2)
+        val fA = emitClass(
+            classesDir,
+            "org/firstinspires/ftc/teamcode/AlphaOp",
+            intConst = 1,
+            classAnnotations = listOf("Lcom/acmerobotics/dashboard/config/Config;"),
+        )
+        val fB = emitClass(
+            classesDir,
+            "org/firstinspires/ftc/teamcode/Helper",
+            intConst = 2,
+            classAnnotations = listOf("Lcom/bylazar/configurables/annotations/Configurable;"),
+        )
         val backend = FakeDeltaBackend()
 
         val acceptedTunnels = AtomicInteger(0)
@@ -381,6 +391,9 @@ class DeltaDexAndSpecTest {
                     deltaBaseSha256 = deltaState.baseSha256,
                     deltaDepth = deltaState.deltaDepth + 1,
                     deltaClassCount = res.deltaOutput.changedClassNames.size,
+                    panelsConfigClasses = outcome.panelsConfigClasses,
+                    pedroTunerClasses = outcome.pedroTunerClasses,
+                    ftcDashboardConfigClasses = outcome.ftcDashboardConfigClasses,
                 )
                 DeltaStateStore.writeAtomically(File(payloadDir, DeltaStateStore.DELTA_DEX_FILE_NAME), dBytes)
                 DeltaStateStore.writeAtomically(
@@ -400,6 +413,9 @@ class DeltaDexAndSpecTest {
                     buildTimestampMs = now,
                     hotReloadPackages = listOf("org.firstinspires.ftc.teamcode"),
                     preIndexed = true,
+                    panelsConfigClasses = outcome.panelsConfigClasses,
+                    pedroTunerClasses = outcome.pedroTunerClasses,
+                    ftcDashboardConfigClasses = outcome.ftcDashboardConfigClasses,
                 )
                 DeltaStateStore.writeAtomically(File(payloadDir, "payload.dex"), res.fullDexBytes)
                 DeltaStateStore.writeAtomically(
@@ -423,6 +439,9 @@ class DeltaDexAndSpecTest {
                     beforeReloadClasses = outcome.beforeReloadClasses,
                     afterReloadClasses = outcome.afterReloadClasses,
                     hardwareClasses = outcome.hardwareClasses,
+                    panelsConfigClasses = outcome.panelsConfigClasses,
+                    pedroTunerClasses = outcome.pedroTunerClasses,
+                    ftcDashboardConfigClasses = outcome.ftcDashboardConfigClasses,
                     classes = outcome.includedClasses.associate { it.binaryName to it.contentSha256 },
                 ),
             )
@@ -448,7 +467,12 @@ class DeltaDexAndSpecTest {
             assertEquals(out1.sentManifest.generationId, state1.baseGenId)
 
             // Step 2: 1-class edit -> lazy delta build + fast delta deploy
-            emitClass(classesDir, "org/firstinspires/ftc/teamcode/AlphaOp", intConst = 42)
+            emitClass(
+                classesDir,
+                "org/firstinspires/ftc/teamcode/AlphaOp",
+                intConst = 42,
+                classAnnotations = listOf("Lcom/acmerobotics/dashboard/config/Config;"),
+            )
             runBuild(lazyFullMerge = true)
             assertFalse(DeltaStateStore.loadBuildSnapshots(payloadDir)!!.fullPayloadFresh)
 
@@ -479,7 +503,12 @@ class DeltaDexAndSpecTest {
             hubGen.set(null)
             hubSha.set(null)
             hubDepth.set(0)
-            emitClass(classesDir, "org/firstinspires/ftc/teamcode/AlphaOp", intConst = 99)
+            emitClass(
+                classesDir,
+                "org/firstinspires/ftc/teamcode/AlphaOp",
+                intConst = 99,
+                classAnnotations = listOf("Lcom/acmerobotics/dashboard/config/Config;"),
+            )
             runBuild(lazyFullMerge = true)
             assertFalse(DeltaStateStore.loadBuildSnapshots(payloadDir)!!.fullPayloadFresh)
 
@@ -502,6 +531,11 @@ class DeltaDexAndSpecTest {
             assertTrue(receivedManifests[1].isDelta)
             assertTrue(receivedManifests[2].isDelta)
             assertFalse(receivedManifests[3].isDelta)
+            // Complete dashboard class lists preserved across full, delta, AND lazy-materialized full fallback!
+            for (m in receivedManifests) {
+                assertEquals(listOf("org.firstinspires.ftc.teamcode.Helper"), m.panelsConfigClasses)
+                assertEquals(listOf("org.firstinspires.ftc.teamcode.AlphaOp"), m.ftcDashboardConfigClasses)
+            }
 
             // ALL 5 round-trips (full1, delta2, status3, delta3-mismatch, full3) reused ONE tunnel!
             assertEquals(1, acceptedTunnels.get())
@@ -550,9 +584,17 @@ class DeltaDexAndSpecTest {
         ): ByteArray = classes.joinToString("\n") { "FULL:${it.binaryName}:${it.contentSha256}" }.toByteArray()
     }
 
-    private fun emitClass(root: File, internalName: String, intConst: Int): File {
+    private fun emitClass(
+        root: File,
+        internalName: String,
+        intConst: Int,
+        classAnnotations: List<String> = emptyList(),
+    ): File {
         val cw = ClassWriter(ClassWriter.COMPUTE_MAXS)
         cw.visit(Opcodes.V1_8, Opcodes.ACC_PUBLIC, internalName, null, "java/lang/Object", null)
+        for (desc in classAnnotations) {
+            cw.visitAnnotation(desc, true).visitEnd()
+        }
         val init = cw.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "()V", null, null)
         init.visitCode()
         init.visitVarInsn(Opcodes.ALOAD, 0)
