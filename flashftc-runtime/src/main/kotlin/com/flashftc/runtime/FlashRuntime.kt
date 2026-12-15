@@ -1,0 +1,559 @@
+package com.flashftc.runtime
+
+import android.content.Context
+import com.flashftc.protocol.DeployResult
+import com.flashftc.protocol.DeployStatus
+import com.flashftc.protocol.FlashConstants
+import com.flashftc.protocol.FlashManifest
+import com.flashftc.protocol.MiniJson
+import com.flashftc.protocol.OpModeInfo
+import com.flashftc.protocol.RuntimeStatus
+import com.qualcomm.ftccommon.FtcEventLoop
+import com.qualcomm.robotcore.util.RobotLog
+import org.firstinspires.ftc.robotcore.internal.opmode.RegisteredOpModes
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
+
+/**
+ * Listener interface allowing FTC team code or third-party integrations (such as Panels or
+ * custom tuning dashboards) to observe FlashFTC hot-reload events.
+ */
+interface FlashReloadListener {
+    fun onBeforeHotReload(currentGenerationId: String?) {}
+    fun onAfterHotReload(
+        generationId: String,
+        classLoader: ClassLoader,
+        opModes: List<OpModeInfo>,
+    ) {}
+    fun onHotReloadCleared() {}
+}
+
+/**
+ * Core FlashFTC runtime singleton running inside the FTC Robot Controller app.
+ *
+ * Automatically initialized by [FlashFtcHooks] via the FTC SDK's `@OnCreate`, `@OnCreateEventLoop`,
+ * and `@OnDestroy` lifecycle annotations—zero manual wiring in `FtcRobotControllerActivity` needed.
+ */
+class FlashRuntime private constructor(private val appContext: Context) : HotReloadRequestHandler {
+    private val startedAtMs = System.currentTimeMillis()
+    private val swapLock = Any()
+    private val persistenceLock = Any()
+    private val persistEpoch = AtomicLong(0L)
+
+    private val dexLoader = DexPayloadLoader(appContext)
+    private val persistence = StatePersistence(appContext)
+    private val swapper = OpModeHotSwapper(appContext)
+    private val lifecycleGuard = LifecycleGuard { pending ->
+        applyGenerationNow(
+            manifest = pending.manifest,
+            dexBytes = pending.dexBytes,
+            schedulePersist = false,
+            skipShaVerification = true,
+        )
+    }
+    private val server = HotReloadServer(FlashConstants.DEFAULT_SERVER_PORT, this)
+    private val listeners = CopyOnWriteArrayList<FlashReloadListener>()
+    private val bootRestoreExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "FlashFTC-BootRestore").apply { isDaemon = true }
+    }
+    private val persistenceExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "FlashFTC-Persist").apply { isDaemon = true }
+    }
+
+    @Volatile
+    private var eventLoop: FtcEventLoop? = null
+
+    @Volatile
+    private var activeGeneration: LoadedGeneration? = null
+
+    @Volatile
+    private var activeBeforeHooks: List<HookMethod> = emptyList()
+
+    @Volatile
+    private var lastError: String? = null
+
+    val isHotLoaded: Boolean get() = activeGeneration != null
+    val currentGenerationId: String? get() = activeGeneration?.manifest?.generationId
+    val currentClassLoader: ClassLoader? get() = activeGeneration?.classLoader
+
+    fun addReloadListener(listener: FlashReloadListener) {
+        listeners.addIfAbsent(listener)
+    }
+
+    fun removeReloadListener(listener: FlashReloadListener) {
+        listeners.remove(listener)
+    }
+
+    internal fun onStartupReconcile() {
+        synchronized(persistenceLock) {
+            persistence.reconcileWithBaseApk()
+        }
+    }
+
+    @Volatile
+    private var isShutdown = false
+
+    internal fun startServer() {
+        if (isShutdown) return
+        server.start()
+    }
+
+    internal fun shutdown() {
+        isShutdown = true
+        server.stop()
+        lifecycleGuard.shutdown()
+        swapper.shutdown()
+        bootRestoreExecutor.shutdownNow()
+        persistenceExecutor.shutdown()
+        runCatching { persistenceExecutor.awaitTermination(500, TimeUnit.MILLISECONDS) }
+    }
+
+    internal fun onEventLoopCreated(loop: FtcEventLoop) {
+        eventLoop = loop
+        val opModeMgr = loop.opModeManager
+        if (opModeMgr != null) {
+            lifecycleGuard.attach(opModeMgr)
+        }
+
+        // Restore persisted (or staged) hot-load bundle asynchronously once base OpModes finish registering
+        bootRestoreExecutor.execute {
+            awaitPendingPersistence()
+
+            val current = activeGeneration
+            if (current != null) {
+                // Event loop restarted (e.g. "Restart Robot") while process stayed alive: re-apply active generation
+                val persisted = synchronized(persistenceLock) { persistence.loadIfValid() }
+                if (persisted != null) {
+                    RobotLog.ii(TAG, "Re-applying active FlashFTC generation %s after EventLoop recreate", persisted.manifest.generationId)
+                    applyGenerationNow(
+                        manifest = persisted.manifest,
+                        dexBytes = persisted.dexBytes,
+                        schedulePersist = false,
+                        skipShaVerification = true,
+                    )
+                }
+                return@execute
+            }
+
+            val persisted = synchronized(persistenceLock) { persistence.loadIfValid() } ?: return@execute
+            RobotLog.ii(TAG, "Restoring persisted FlashFTC generation %s on startup", persisted.manifest.generationId)
+            val result = applyGenerationNow(
+                manifest = persisted.manifest,
+                dexBytes = persisted.dexBytes,
+                schedulePersist = false,
+                isBootRestore = true,
+                skipShaVerification = true,
+            )
+            if (result.status == DeployStatus.ERROR) {
+                RobotLog.ee(
+                    TAG,
+                    "Failed to restore persisted FlashFTC generation (%s); clearing broken bundle and keeping base APK.",
+                    result.message,
+                )
+                persistEpoch.incrementAndGet()
+                synchronized(persistenceLock) {
+                    persistence.clear()
+                    dexLoader.clearAllGeneratedFiles()
+                }
+            }
+        }
+    }
+
+    override fun getStatus(): RuntimeStatus {
+        val current = activeGeneration
+        return RuntimeStatus(
+            hotLoaded = current != null,
+            generationId = current?.manifest?.generationId,
+            sha256 = current?.manifest?.sha256,
+            pendingGenerationId = lifecycleGuard.pendingGenerationId(),
+            activeOpMode = lifecycleGuard.activeOpModeName(),
+            opModeRunning = lifecycleGuard.isOpModeRunning(),
+            eventLoopBound = eventLoop != null,
+            uptimeMs = System.currentTimeMillis() - startedAtMs,
+            baseApkUpdateTimeMs = persistence.currentBaseApkUpdateTimeMs(),
+            baseApkFingerprint = persistence.currentBaseApkFingerprint(),
+            loadedOpModes = swapper.getLastRegisteredOpModes(),
+            lastError = lastError,
+        )
+    }
+
+    override fun inspectRegisteredOpModeJson(opModeName: String?): String {
+        val registered = RegisteredOpModes.getInstance()
+        val allOpModes = registered.opModes
+        if (opModeName.isNullOrBlank()) {
+            return MiniJson.encodeObject(
+                linkedMapOf(
+                    "totalRegistered" to allOpModes.size,
+                    "names" to allOpModes.map { it.name },
+                )
+            )
+        }
+        val meta = runCatching { registered.getOpModeMetadata(opModeName) }.getOrNull()
+        val instance = if (meta != null) {
+            runCatching { registered.getOpMode(opModeName) }.getOrNull()
+        } else {
+            null
+        }
+        val instanceCl = instance?.javaClass?.classLoader
+        val isHotLoadedCl = instanceCl != null && (
+            instanceCl is HotLoadedClassLoader ||
+                instanceCl.parent is HotLoadedClassLoader ||
+                instanceCl === activeGeneration?.classLoader
+            )
+        return MiniJson.encodeObject(
+            linkedMapOf(
+                "found" to (instance != null),
+                "name" to opModeName,
+                "className" to instance?.javaClass?.name,
+                "classLoader" to instanceCl?.javaClass?.name,
+                "isHotLoadedClassLoader" to isHotLoadedCl,
+                "flavor" to meta?.flavor?.name,
+                "group" to meta?.group,
+                "autoTransition" to meta?.autoTransition,
+            )
+        )
+    }
+
+    override fun handleIncomingDeploy(
+        manifest: FlashManifest,
+        dexBytes: ByteArray,
+        forceStop: Boolean,
+        forceReload: Boolean,
+    ): DeployResult {
+        // Compute SHA-256 ONCE per deploy and verify manifest integrity up front
+        val incomingSha = FlashConstants.sha256Hex(dexBytes)
+        if (manifest.sha256.isNotBlank() && !manifest.sha256.equals(incomingSha, ignoreCase = true)) {
+            val msg = "DEX SHA-256 mismatch: manifest=${manifest.sha256}, actual=$incomingSha"
+            lastError = msg
+            RobotLog.ee(TAG, "%s", msg)
+            return DeployResult(
+                status = DeployStatus.ERROR,
+                message = msg,
+                generationId = manifest.generationId,
+                sha256 = incomingSha,
+                activeOpMode = lifecycleGuard.activeOpModeName(),
+            )
+        }
+
+        val normalizedManifest = if (manifest.sha256.isBlank()) {
+            manifest.copy(sha256 = incomingSha)
+        } else {
+            manifest
+        }
+
+        val current = activeGeneration
+        if (!forceReload &&
+            current != null &&
+            current.manifest.sha256.equals(incomingSha, ignoreCase = true) &&
+            lifecycleGuard.pendingGenerationId() == null
+        ) {
+            return DeployResult(
+                status = DeployStatus.UNCHANGED,
+                message = "Payload SHA-256 matches active generation ${current.manifest.generationId}",
+                generationId = current.manifest.generationId,
+                sha256 = current.manifest.sha256,
+                opModes = swapper.getLastRegisteredOpModes(),
+                activeOpMode = lifecycleGuard.activeOpModeName(),
+            )
+        }
+
+        if (lifecycleGuard.isOpModeRunning()) {
+            if (forceStop) {
+                lifecycleGuard.requestForceStopActiveOpMode()
+                val deadline = System.currentTimeMillis() + 3_000L
+                while (lifecycleGuard.isOpModeRunning() && System.currentTimeMillis() < deadline) {
+                    Thread.sleep(25)
+                }
+            }
+            if (lifecycleGuard.isOpModeRunning()) {
+                // Persist asynchronously immediately so power-cycling while queued preserves latest deploy
+                schedulePersistAndCleanupAsync(normalizedManifest, dexBytes, keepArtifactName = null)
+                lifecycleGuard.enqueue(PendingSwap(normalizedManifest, dexBytes))
+                val activeName = lifecycleGuard.activeOpModeName()
+                RobotLog.ii(
+                    TAG,
+                    "Queued FlashFTC generation %s until active OpMode '%s' stops",
+                    normalizedManifest.generationId,
+                    activeName,
+                )
+                return DeployResult(
+                    status = DeployStatus.QUEUED,
+                    message = "Active OpMode '$activeName' is running; hot-load queued and will apply automatically on STOP.",
+                    generationId = normalizedManifest.generationId,
+                    sha256 = normalizedManifest.sha256,
+                    activeOpMode = activeName,
+                )
+            }
+        }
+
+        return applyGenerationNow(
+            manifest = normalizedManifest,
+            dexBytes = dexBytes,
+            schedulePersist = true,
+            skipShaVerification = true,
+        )
+    }
+
+    private fun applyGenerationNow(
+        manifest: FlashManifest,
+        dexBytes: ByteArray,
+        schedulePersist: Boolean,
+        isBootRestore: Boolean = false,
+        skipShaVerification: Boolean = false,
+    ): DeployResult {
+        val t0 = System.nanoTime()
+        return synchronized(swapLock) {
+            try {
+                // 1. Load DEX into fresh child-first ClassLoader BEFORE touching live OpModes
+                val parentCl = appContext.classLoader ?: FlashRuntime::class.java.classLoader!!
+                val loaded = dexLoader.load(
+                    manifest = manifest,
+                    dexBytes = dexBytes,
+                    parentClassLoader = parentCl,
+                    skipShaVerification = skipShaVerification,
+                )
+
+                // 2. Scan classes (pre-indexed selective load when manifest.preIndexed == true)
+                val tScan0 = System.nanoTime()
+                val scanResult = ClassScanner.scan(loaded)
+                val scanMs = (System.nanoTime() - tScan0) / 1_000_000L
+
+                // Guard on boot restore: never replace working base-APK OpModes with an empty broken bundle
+                if (isBootRestore && scanResult.opModes.isEmpty() && scanResult.registrarMethods.isEmpty()) {
+                    throw IllegalStateException(
+                        "Persisted FlashFTC bundle ${manifest.generationId} contains 0 loadable OpModes; refusing to override base APK."
+                    )
+                }
+
+                // 3. Invoke before-reload hooks on previous generation + listeners
+                val tBeforeHooks0 = System.nanoTime()
+                invokeBeforeReloadHooks()
+                val beforeHooksMs = (System.nanoTime() - tBeforeHooks0) / 1_000_000L
+
+                // 4. Atomically swap OpModes in RegisteredOpModes & notify Driver Station
+                val swapOutcome = swapper.applySwap(
+                    scanResult = scanResult,
+                    hotReloadPackages = manifest.hotReloadPackages,
+                    eventLoop = eventLoop,
+                )
+                val registeredOpModes = swapOutcome.opModes
+
+                activeGeneration = loaded
+                activeBeforeHooks = scanResult.beforeReloadHooks
+                lastError = null
+
+                // 5. Invoke after-reload hooks & listeners
+                val tAfterHooks0 = System.nanoTime()
+                invokeAfterReloadHooks(scanResult.afterReloadHooks, loaded, registeredOpModes)
+                val afterHooksMs = (System.nanoTime() - tAfterHooks0) / 1_000_000L
+
+                val swapMs = beforeHooksMs + swapOutcome.swapMs
+                val notifyMs = swapOutcome.notifyMs + afterHooksMs
+                val elapsedMs = (System.nanoTime() - t0) / 1_000_000L
+
+                // 6. Persist to disk + prune old generations asynchronously AFTER swap succeeds
+                if (schedulePersist) {
+                    schedulePersistAndCleanupAsync(manifest, dexBytes, loaded.keepArtifactName)
+                } else if (loaded.keepArtifactName != null) {
+                    scheduleCleanupAsync(loaded.keepArtifactName)
+                }
+
+                RobotLog.ii(
+                    TAG,
+                    "Applied %s in %dms (write=%dms, cl=%dms, scan=%dms, swap=%dms, notify=%dms, preIndexed=%s, classes=%d/%d)",
+                    manifest.generationId,
+                    elapsedMs,
+                    loaded.dexWriteMs,
+                    loaded.classLoaderMs,
+                    scanMs,
+                    swapMs,
+                    notifyMs,
+                    manifest.preIndexed,
+                    scanResult.inspectedClassCount,
+                    manifest.classCount,
+                )
+
+                val warnSuffix = if (scanResult.warnings.isNotEmpty()) {
+                    " (${scanResult.warnings.size} warning(s))"
+                } else {
+                    ""
+                }
+
+                DeployResult(
+                    status = DeployStatus.APPLIED,
+                    message = "Applied generation ${manifest.generationId} with ${registeredOpModes.size} OpMode(s)$warnSuffix",
+                    generationId = manifest.generationId,
+                    sha256 = manifest.sha256,
+                    reloadTimeMs = elapsedMs,
+                    opModes = registeredOpModes,
+                    activeOpMode = lifecycleGuard.activeOpModeName(),
+                    dexWriteMs = loaded.dexWriteMs,
+                    classLoaderMs = loaded.classLoaderMs,
+                    scanMs = scanMs,
+                    swapMs = swapMs,
+                    notifyMs = notifyMs,
+                )
+            } catch (t: Throwable) {
+                lastError = "${t.javaClass.simpleName}: ${t.message}"
+                RobotLog.ee(TAG, t, "FlashFTC hot-load failed for generation %s", manifest.generationId)
+                DeployResult(
+                    status = DeployStatus.ERROR,
+                    message = "Hot-load failed: ${t.message ?: t.javaClass.simpleName}",
+                    generationId = manifest.generationId,
+                    sha256 = manifest.sha256,
+                    reloadTimeMs = (System.nanoTime() - t0) / 1_000_000L,
+                    activeOpMode = lifecycleGuard.activeOpModeName(),
+                    errorDetails = t.stackTraceToString(),
+                )
+            }
+        }
+    }
+
+    /**
+     * Clears persisted hot-loaded bundles and restores the base APK's original OpModes live.
+     */
+    override fun clearHotLoad(): DeployResult {
+        val t0 = System.nanoTime()
+        return synchronized(swapLock) {
+            try {
+                lifecycleGuard.clearPending()
+                invokeBeforeReloadHooks()
+                persistEpoch.incrementAndGet()
+                synchronized(persistenceLock) {
+                    persistence.clear()
+                    dexLoader.clearAllGeneratedFiles()
+                }
+
+                val restored = swapper.restoreBaseApkOpModes(eventLoop)
+                activeGeneration = null
+                activeBeforeHooks = emptyList()
+                lastError = null
+
+                for (listener in listeners) {
+                    runCatching { listener.onHotReloadCleared() }
+                }
+
+                DeployResult(
+                    status = DeployStatus.CLEARED,
+                    message = "Cleared hot-loaded code and restored ${restored.size} base-APK OpMode(s).",
+                    reloadTimeMs = (System.nanoTime() - t0) / 1_000_000L,
+                    opModes = restored,
+                    activeOpMode = lifecycleGuard.activeOpModeName(),
+                )
+            } catch (t: Throwable) {
+                lastError = "${t.javaClass.simpleName}: ${t.message}"
+                DeployResult(
+                    status = DeployStatus.ERROR,
+                    message = "Failed to clear hot-loaded code: ${t.message ?: t.javaClass.simpleName}",
+                    errorDetails = t.stackTraceToString(),
+                )
+            }
+        }
+    }
+
+    private fun schedulePersistAndCleanupAsync(
+        manifest: FlashManifest,
+        dexBytes: ByteArray,
+        keepArtifactName: String?,
+    ) {
+        val epoch = persistEpoch.incrementAndGet()
+        runCatching {
+            persistenceExecutor.execute {
+                synchronized(persistenceLock) {
+                    if (persistEpoch.get() != epoch) return@execute
+                    try {
+                        persistence.save(manifest, dexBytes)
+                    } catch (t: Throwable) {
+                        RobotLog.ww(TAG, t, "Failed to persist incoming FlashFTC payload")
+                    }
+                    if (keepArtifactName != null) {
+                        dexLoader.cleanupOldGenerations(keepArtifactName)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun scheduleCleanupAsync(keepArtifactName: String) {
+        runCatching {
+            persistenceExecutor.execute {
+                synchronized(persistenceLock) {
+                    dexLoader.cleanupOldGenerations(keepArtifactName)
+                }
+            }
+        }
+    }
+
+    private fun awaitPendingPersistence() {
+        runCatching {
+            persistenceExecutor.submit {}.get(2, TimeUnit.SECONDS)
+        }
+    }
+
+    private fun invokeBeforeReloadHooks() {
+        val prevGenId = activeGeneration?.manifest?.generationId
+        for (hook in activeBeforeHooks) {
+            try {
+                hook.method.invoke(hook.instance)
+            } catch (t: Throwable) {
+                RobotLog.ww(TAG, t, "Error in @OnBeforeHotReload %s.%s", hook.declaringClass.name, hook.method.name)
+            }
+        }
+        for (listener in listeners) {
+            runCatching { listener.onBeforeHotReload(prevGenId) }
+        }
+    }
+
+    private fun invokeAfterReloadHooks(
+        hooks: List<HookMethod>,
+        loaded: LoadedGeneration,
+        opModes: List<OpModeInfo>,
+    ) {
+        for (hook in hooks) {
+            try {
+                hook.method.invoke(hook.instance)
+            } catch (t: Throwable) {
+                RobotLog.ww(TAG, t, "Error in @OnAfterHotReload %s.%s", hook.declaringClass.name, hook.method.name)
+            }
+        }
+        for (listener in listeners) {
+            runCatching {
+                listener.onAfterHotReload(loaded.manifest.generationId, loaded.classLoader, opModes)
+            }
+        }
+    }
+
+    companion object {
+        private const val TAG = "FlashFTC:Runtime"
+
+        @Volatile
+        private var instance: FlashRuntime? = null
+
+        @JvmStatic
+        fun getInstance(): FlashRuntime? = instance
+
+        internal fun getOrCreate(context: Context): FlashRuntime {
+            val existing = instance
+            if (existing != null && !existing.isShutdown) return existing
+            return synchronized(this) {
+                val curr = instance
+                if (curr != null && !curr.isShutdown) {
+                    curr
+                } else {
+                    FlashRuntime(context.applicationContext).also { instance = it }
+                }
+            }
+        }
+
+        internal fun shutdownAndClear() {
+            val toStop = synchronized(this) {
+                val curr = instance
+                instance = null
+                curr
+            }
+            toStop?.shutdown()
+        }
+    }
+}
