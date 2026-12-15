@@ -106,4 +106,30 @@ abstract class FlashFtcExtension @Inject constructor(objects: ObjectFactory) {
      */
     val stabilizeFtcBuildTime: Property<Boolean> = objects.property(Boolean::class.java)
         .convention(true)
+
+    /**
+     * Automatically adds `debugImplementation(runtimeCoordinate)` when neither `implementation`,
+     * `debugImplementation`, nor `api` already declares `flashftc-runtime`.
+     *
+     * Because it injects into `debugImplementation`, competition `release` APKs never bundle
+     * `flashftc-runtime`, while new FTC teams only need a single `id 'com.flashftc'` line.
+     * Defaults to `true`.
+     */
+    val autoAddRuntime: Property<Boolean> = objects.property(Boolean::class.java)
+        .convention(true)
+
+    /**
+     * Maven coordinate injected into `debugImplementation` when [autoAddRuntime] is `true`.
+     * Defaults to `"com.flashftc:flashftc-runtime:<pluginVersion>"`.
+     */
+    val runtimeCoordinate: Property<String> = objects.property(String::class.java)
+        .convention("com.flashftc:flashftc-runtime:${FlashFtcPlugin.resolvePluginVersion()}")
+
+    /**
+     * Controls whether the Robot Controller sends a live non-blocking toast notification to the
+     * Driver Station when `flashDeploy` or `flashClear` completes. When `false`, appends
+     * `?toast=false` to the runtime HTTP request. Defaults to `true`.
+     */
+    val notifyDriverStation: Property<Boolean> = objects.property(Boolean::class.java)
+        .convention(true)
 }

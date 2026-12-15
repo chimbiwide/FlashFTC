@@ -7,9 +7,13 @@ import org.gradle.api.file.RegularFileProperty
 import org.gradle.api.provider.ListProperty
 import org.gradle.api.provider.Property
 import org.gradle.api.tasks.Classpath
+import org.gradle.api.tasks.IgnoreEmptyDirectories
 import org.gradle.api.tasks.Input
+import org.gradle.api.tasks.InputFiles
 import org.gradle.api.tasks.Optional
 import org.gradle.api.tasks.OutputFile
+import org.gradle.api.tasks.PathSensitive
+import org.gradle.api.tasks.PathSensitivity
 import org.gradle.api.tasks.TaskAction
 import java.io.File
 
@@ -55,6 +59,10 @@ abstract class FlashExportSpecTask : DefaultTask() {
 
     @get:Input
     abstract val payloadDir: Property<String>
+
+    @get:Input
+    @get:Optional
+    abstract val buildDirPath: Property<String>
 
     @get:Classpath
     abstract val compileClasspath: ConfigurableFileCollection
@@ -131,6 +139,34 @@ abstract class FlashExportSpecTask : DefaultTask() {
     @get:Input
     abstract val autoLaunchRobotController: Property<Boolean>
 
+    @get:Input
+    abstract val notifyDriverStation: Property<Boolean>
+
+    @get:Input
+    abstract val manifestFiles: ListProperty<String>
+
+    @get:Input
+    abstract val resourceDirs: ListProperty<String>
+
+    @get:Input
+    abstract val buildFiles: ListProperty<String>
+
+    @get:InputFiles
+    @get:Optional
+    @get:PathSensitive(PathSensitivity.RELATIVE)
+    abstract val driftManifestInputs: ConfigurableFileCollection
+
+    @get:InputFiles
+    @get:Optional
+    @get:IgnoreEmptyDirectories
+    @get:PathSensitive(PathSensitivity.RELATIVE)
+    abstract val driftResourceInputs: ConfigurableFileCollection
+
+    @get:InputFiles
+    @get:Optional
+    @get:PathSensitive(PathSensitivity.RELATIVE)
+    abstract val driftBuildFileInputs: ConfigurableFileCollection
+
     @get:OutputFile
     abstract val specFile: RegularFileProperty
 
@@ -167,12 +203,67 @@ abstract class FlashExportSpecTask : DefaultTask() {
         val existingKtDirs = filterExistingDirs(kotlinSourceDirs.get())
         val existingJavaDirs = filterExistingDirs(javaSourceDirs.get())
 
+        val projectDir = File(projectDirPath.get())
+        val rootProjectDir = File(rootProjectDirPath.get())
+        val variantName = variant.get()
+        val payloadDirFile = File(payloadDir.get())
+
+        val existingManifestFiles = filterExistingFiles(
+            manifestFiles.get() + listOf(
+                File(projectDir, "src/main/AndroidManifest.xml").absolutePath,
+                File(projectDir, "src/$variantName/AndroidManifest.xml").absolutePath,
+            )
+        )
+        val existingResourceDirs = filterExistingDirs(
+            resourceDirs.get() + listOf(
+                File(projectDir, "src/main/res").absolutePath,
+                File(projectDir, "src/main/assets").absolutePath,
+                File(projectDir, "src/$variantName/res").absolutePath,
+                File(projectDir, "src/$variantName/assets").absolutePath,
+            )
+        )
+        val existingBuildFiles = filterExistingFiles(
+            buildFiles.get().ifEmpty {
+                BaseApkDriftDetector.resolveExistingBuildFiles(rootProjectDir, projectDir)
+            }
+        )
+
+        val excludedBuildDirs = BaseApkDriftDetector.resolveModuleBuildDirs(
+            projectDir = projectDir,
+            buildDir = buildDirPath.orNull?.takeIf { it.isNotBlank() }?.let(::File),
+            payloadDir = payloadDirFile,
+        )
+        val dependenciesHash = BaseApkDriftDetector.computeDependenciesHash(
+            classpathFiles = resolvedClasspath.map(::File),
+            excludedParentDirs = excludedBuildDirs,
+        )
+        val (manifestHash, _) = BaseApkDriftDetector.computeManifestSnapshot(
+            projectDir = projectDir,
+            variant = variantName,
+            configuredManifestFiles = existingManifestFiles,
+        )
+        val (resourcesHash, _) = BaseApkDriftDetector.computeResourcesSnapshot(
+            projectDir = projectDir,
+            variant = variantName,
+            configuredResourceDirs = existingResourceDirs,
+        )
+        val buildFilesHash = BaseApkDriftDetector.computeBuildFilesHash(
+            rootProjectDir = rootProjectDir,
+            configuredBuildFiles = existingBuildFiles,
+        )
+        val pinnedClassesHash = computeExportedPinnedClassesHash(
+            kotlinClassesPath = ktClassesPath,
+            javaClassesPath = javaClassesPath,
+            payloadDir = payloadDirFile,
+        )
+        val baselineFilePath = BaseApkDriftDetector.baselineFile(payloadDirFile).absolutePath
+
         val specMap = linkedMapOf<String, Any?>(
             "schemaVersion" to SCHEMA_VERSION,
             "projectDir" to projectDirPath.get(),
             "rootProjectDir" to rootProjectDirPath.get(),
             "modulePath" to modulePath.get(),
-            "variant" to variant.get(),
+            "variant" to variantName,
             "minApi" to minApi.get(),
             "kotlinSourceDirs" to existingKtDirs,
             "javaSourceDirs" to existingJavaDirs,
@@ -204,6 +295,16 @@ abstract class FlashExportSpecTask : DefaultTask() {
             "compressPayload" to compressPayload.get(),
             "forceStopActiveOpMode" to forceStopActiveOpMode.get(),
             "autoLaunchRobotController" to autoLaunchRobotController.get(),
+            "notifyDriverStation" to notifyDriverStation.get(),
+            "manifestFiles" to existingManifestFiles,
+            "resourceDirs" to existingResourceDirs,
+            "buildFiles" to existingBuildFiles,
+            "dependenciesHash" to dependenciesHash,
+            "manifestHash" to manifestHash,
+            "resourcesHash" to resourcesHash,
+            "pinnedClassesHash" to pinnedClassesHash,
+            "buildFilesHash" to buildFilesHash,
+            "baselineFile" to baselineFilePath,
             "exportedAtMs" to System.currentTimeMillis(),
         )
 
@@ -221,6 +322,50 @@ abstract class FlashExportSpecTask : DefaultTask() {
             resolvedClasspath.size,
             if (resolvedD8Jar.isNotEmpty()) File(resolvedD8Jar).name else "auto",
         )
+    }
+
+    private fun computeExportedPinnedClassesHash(
+        kotlinClassesPath: String,
+        javaClassesPath: String,
+        payloadDir: File,
+    ): String {
+        val classFiles = ArrayList<File>()
+        val seenDirs = LinkedHashSet<String>()
+        for (raw in listOf(kotlinClassesPath, javaClassesPath)) {
+            if (raw.isBlank()) continue
+            val dir = File(raw)
+            if (!dir.isDirectory) continue
+            if (!seenDirs.add(canonicalPathOf(dir))) continue
+            dir.walkTopDown()
+                .filter { it.isFile && it.name.endsWith(".class") }
+                .forEach { classFiles.add(it) }
+        }
+        if (classFiles.isNotEmpty()) {
+            val outcome = ClassfileAnnotationScanner.scanAndFilter(
+                classFiles = classFiles,
+                hotReloadPackages = hotReloadPackages.get(),
+                configuredPinnedClasses = pinnedClasses.get().toSet(),
+                configuredPinnedPackages = pinnedPackages.get(),
+            )
+            return BaseApkDriftDetector.computePinnedClassesHash(outcome.pinnedClassHashes)
+        }
+        val snapshots = DeltaStateStore.loadBuildSnapshots(payloadDir) ?: return ""
+        return BaseApkDriftDetector.computePinnedClassesHash(snapshots.pinnedClassHashes)
+    }
+
+    private fun filterExistingFiles(candidates: List<String>): List<String> {
+        val result = ArrayList<String>(candidates.size)
+        val seen = LinkedHashSet<String>()
+        for (raw in candidates) {
+            if (raw.isBlank()) continue
+            val file = File(raw)
+            if (!file.isFile) continue
+            val canonical = canonicalPathOf(file)
+            if (seen.add(canonical)) {
+                result.add(file.absolutePath)
+            }
+        }
+        return result
     }
 
     private fun filterExistingDirs(candidates: List<String>): List<String> {

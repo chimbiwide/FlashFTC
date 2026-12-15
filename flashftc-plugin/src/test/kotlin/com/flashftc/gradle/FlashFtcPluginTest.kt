@@ -25,6 +25,7 @@ class FlashFtcPluginTest {
         assertTrue(FlashFtcPlugin.isFlashOnlyInvocation(listOf("flashDex")))
         assertTrue(FlashFtcPlugin.isFlashOnlyInvocation(listOf(":TeamCode:flashLoad")))
         assertTrue(FlashFtcPlugin.isFlashOnlyInvocation(listOf("flashStatus", "flashClear")))
+        assertTrue(FlashFtcPlugin.isFlashOnlyInvocation(listOf(":TeamCode:flashInitIde")))
 
         assertFalse(FlashFtcPlugin.isFlashOnlyInvocation(emptyList()))
         assertFalse(FlashFtcPlugin.isFlashOnlyInvocation(listOf(":TeamCode:installDebug")))
@@ -249,7 +250,7 @@ class FlashFtcPluginTest {
         assertFalse(deltaDexFile.exists(), "delta.dex must be removed when a class is deleted")
         assertFalse(deltaManifestFile.exists())
 
-        // 6. Dry-run all 6 tasks with --configuration-cache to prove every task serializes cleanly
+        // 6. Dry-run all 7 tasks with --configuration-cache to prove every task serializes cleanly
         val dryRun = GradleRunner.create()
             .withProjectDir(projectDir)
             .withPluginClasspath()
@@ -260,6 +261,7 @@ class FlashFtcPluginTest {
                 ":TeamCode:flashConnectWifi",
                 ":TeamCode:flashClear",
                 ":TeamCode:flashLoad",
+                ":TeamCode:flashInitIde",
                 "-m",
                 "--configuration-cache",
                 "--stacktrace",

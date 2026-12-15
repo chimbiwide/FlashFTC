@@ -38,6 +38,24 @@ gradlePlugin {
     }
 }
 
+tasks.named<ProcessResources>("processResources") {
+    val pluginVersion = project.version.toString()
+    inputs.property("pluginVersion", pluginVersion)
+    filesMatching("META-INF/flashftc/plugin.properties") {
+        expand("version" to pluginVersion)
+    }
+}
+
+tasks.named<Jar>("jar") {
+    val pluginVersion = project.version.toString()
+    manifest {
+        attributes(
+            "Implementation-Title" to "FlashFTC Gradle Plugin",
+            "Implementation-Version" to pluginVersion,
+        )
+    }
+}
+
 tasks.test {
     useJUnitPlatform()
 }

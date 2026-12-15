@@ -83,6 +83,8 @@ internal data class BuildClassSnapshots(
     val panelsConfigClasses: List<String> = emptyList(),
     val pedroTunerClasses: List<String> = emptyList(),
     val ftcDashboardConfigClasses: List<String> = emptyList(),
+    val pinnedClassHashes: Map<String, String> = emptyMap(),
+    val dependenciesHash: String = "",
     val classes: Map<String, String>,
 ) {
     fun toJson(): String = MiniJson.encodeObject(
@@ -104,6 +106,8 @@ internal data class BuildClassSnapshots(
             "panelsConfigClasses" to panelsConfigClasses,
             "pedroTunerClasses" to pedroTunerClasses,
             "ftcDashboardConfigClasses" to ftcDashboardConfigClasses,
+            "pinnedClassHashes" to LinkedHashMap(pinnedClassHashes.toSortedMap()),
+            "dependenciesHash" to dependenciesHash,
             "classes" to LinkedHashMap(classes.toSortedMap()),
         )
     )
@@ -118,6 +122,12 @@ internal data class BuildClassSnapshots(
                 val classes = LinkedHashMap<String, String>(rawClasses.size)
                 for ((k, v) in rawClasses) {
                     if (v is String) classes[k] = v
+                }
+                @Suppress("UNCHECKED_CAST")
+                val rawPinnedHashes = (map["pinnedClassHashes"] as? Map<String, Any?>).orEmpty()
+                val pinnedClassHashes = LinkedHashMap<String, String>(rawPinnedHashes.size)
+                for ((k, v) in rawPinnedHashes) {
+                    if (v is String) pinnedClassHashes[k] = v
                 }
                 BuildClassSnapshots(
                     minApi = minApi,
@@ -136,6 +146,8 @@ internal data class BuildClassSnapshots(
                     panelsConfigClasses = stringList(map, "panelsConfigClasses"),
                     pedroTunerClasses = stringList(map, "pedroTunerClasses"),
                     ftcDashboardConfigClasses = stringList(map, "ftcDashboardConfigClasses"),
+                    pinnedClassHashes = pinnedClassHashes,
+                    dependenciesHash = (map["dependenciesHash"] as? String).orEmpty(),
                     classes = classes,
                 )
             }.getOrNull()

@@ -63,6 +63,14 @@ abstract class FlashDexTask : DefaultTask() {
     abstract val sourceModulePath: Property<String>
 
     @get:Input
+    @get:Optional
+    abstract val projectDirPath: Property<String>
+
+    @get:Input
+    @get:Optional
+    abstract val buildDirPath: Property<String>
+
+    @get:Input
     abstract val incrementalDex: Property<Boolean>
 
     @get:Input
@@ -270,6 +278,20 @@ abstract class FlashDexTask : DefaultTask() {
         for (cls in outcome.includedClasses) {
             classMap[cls.binaryName] = cls.contentSha256
         }
+        val excludedDeps = ArrayList<File>(classDirFiles.size + 1).apply {
+            addAll(classDirFiles)
+            androidJar.orNull?.asFile?.let(::add)
+        }
+        val excludedBuildDirs = BaseApkDriftDetector.resolveModuleBuildDirs(
+            projectDir = projectDirPath.orNull?.takeIf { it.isNotBlank() }?.let(::File),
+            buildDir = buildDirPath.orNull?.takeIf { it.isNotBlank() }?.let(::File),
+            payloadDir = outDir,
+        )
+        val dependenciesHash = BaseApkDriftDetector.computeDependenciesHash(
+            classpathFiles = compileClasspath.files,
+            excludedEntries = excludedDeps,
+            excludedParentDirs = excludedBuildDirs,
+        )
         DeltaStateStore.saveBuildSnapshots(
             outDir,
             BuildClassSnapshots(
@@ -289,6 +311,8 @@ abstract class FlashDexTask : DefaultTask() {
                 panelsConfigClasses = outcome.panelsConfigClasses,
                 pedroTunerClasses = outcome.pedroTunerClasses,
                 ftcDashboardConfigClasses = outcome.ftcDashboardConfigClasses,
+                pinnedClassHashes = outcome.pinnedClassHashes,
+                dependenciesHash = dependenciesHash,
                 classes = classMap,
             ),
         )

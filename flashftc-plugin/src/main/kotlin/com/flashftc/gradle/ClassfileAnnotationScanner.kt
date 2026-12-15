@@ -32,6 +32,7 @@ internal data class ClassFilterOutcome(
     val includedClasses: List<ScannedClassInfo>,
     val pinnedClassNames: Set<String>,
     val excludedClassNames: Set<String>,
+    val pinnedClassHashes: Map<String, String> = emptyMap(),
     val opModeClasses: List<String> = emptyList(),
     val registrarClasses: List<String> = emptyList(),
     val beforeReloadClasses: List<String> = emptyList(),
@@ -144,6 +145,7 @@ internal object ClassfileAnnotationScanner {
         }
 
         val includedByName = LinkedHashMap<String, ScannedClassInfo>(scanned.size)
+        val pinnedHashes = LinkedHashMap<String, String>()
         for (cls in scanned) {
             val name = cls.binaryName
             if (isGeneratedResourceOrConfig(name)) {
@@ -152,6 +154,7 @@ internal object ClassfileAnnotationScanner {
             }
             if (isPinnedName(name, pinned, pinnedPkgPrefixes)) {
                 pinned.add(name)
+                pinnedHashes.putIfAbsent(name, cls.contentSha256)
                 continue
             }
             if (isExcludedName(name, excluded)) {
@@ -188,6 +191,7 @@ internal object ClassfileAnnotationScanner {
             includedClasses = includedSorted,
             pinnedClassNames = pinned,
             excludedClassNames = excluded,
+            pinnedClassHashes = LinkedHashMap(pinnedHashes.toSortedMap()),
             opModeClasses = opModeClasses,
             registrarClasses = registrarClasses,
             beforeReloadClasses = beforeReloadClasses,

@@ -3,6 +3,7 @@ package com.flashftc.gradle
 import org.gradle.api.Plugin
 import org.gradle.api.Project
 import org.gradle.api.Task
+import org.gradle.api.artifacts.Configuration
 import org.gradle.api.file.DirectoryProperty
 import org.gradle.api.provider.ListProperty
 import org.gradle.api.provider.MapProperty
@@ -24,6 +25,7 @@ import java.util.Properties
  * - `flashStatus` — inspects attached Control Hubs & live FlashFTC runtime state
  * - `flashConnectWifi` — connects Wi-Fi ADB (optionally bootstrapping `tcpip 5555` from USB)
  * - `flashClear` — clears persisted hot-loaded bundles and restores base-APK OpModes live
+ * - `flashInitIde` -- generates one-click IntelliJ/Android Studio `.run/<name>.run.xml` Run Configurations
  */
 class FlashFtcPlugin : Plugin<Project> {
     override fun apply(project: Project) {
@@ -42,6 +44,10 @@ class FlashFtcPlugin : Plugin<Project> {
         val propIncrementalDex = project.providers.gradleProperty("flash.incrementalDex").map { it.toBoolean() }
         val propDeltaDex = project.providers.gradleProperty("flash.deltaDex").map { it.toBoolean() }
         val propStabilizeBuildTime = project.providers.gradleProperty("flash.stabilizeBuildTime").map { it.toBoolean() }
+        val propNotifyDriverStation = project.providers.gradleProperty("flash.notifyDriverStation")
+            .orElse(project.providers.gradleProperty("flash.toast"))
+            .map { it.toBoolean() }
+        val propOverwriteIde = project.providers.gradleProperty("flash.overwriteIde").map { it.toBoolean() }
 
         val effectiveMode = propMode.orElse(ext.connectionMode)
         val effectiveSerial = propSerial.orElse(ext.serial)
@@ -55,6 +61,8 @@ class FlashFtcPlugin : Plugin<Project> {
         val effectiveIncrementalDex = propIncrementalDex.orElse(ext.incrementalDex)
         val effectiveDeltaDex = propDeltaDex.orElse(ext.deltaDex)
         val effectiveStabilizeBuildTime = propStabilizeBuildTime.orElse(ext.stabilizeFtcBuildTime)
+        val effectiveNotifyDriverStation = propNotifyDriverStation.orElse(ext.notifyDriverStation)
+        val effectiveOverwriteIde = propOverwriteIde.orElse(false)
 
         val payloadDir = project.layout.buildDirectory.dir("intermediates/flashftc")
         val dexCacheDir = project.layout.buildDirectory.dir("intermediates/flashftc/dex-cache")
@@ -79,6 +87,7 @@ class FlashFtcPlugin : Plugin<Project> {
             task.javaClassesDir.set("")
             task.dexCacheDir.set(dexCacheDir.map { it.asFile.absolutePath })
             task.payloadDir.set(payloadDir.map { it.asFile.absolutePath })
+            task.buildDirPath.set(project.layout.buildDirectory.map { it.asFile.absolutePath })
             task.jvmTarget.set("1.8")
             task.kotlinVersion.set("")
             task.kotlinModuleName.set("")
@@ -99,6 +108,10 @@ class FlashFtcPlugin : Plugin<Project> {
             task.compressPayload.set(effectiveCompress)
             task.forceStopActiveOpMode.set(effectiveForceStop)
             task.autoLaunchRobotController.set(ext.autoLaunchRobotController)
+            task.notifyDriverStation.set(effectiveNotifyDriverStation)
+            task.manifestFiles.set(emptyList())
+            task.resourceDirs.set(emptyList())
+            task.buildFiles.set(emptyList())
             task.specFile.set(projectSpecFile)
         }
 
@@ -110,6 +123,8 @@ class FlashFtcPlugin : Plugin<Project> {
             task.pinnedClasses.set(ext.pinnedClasses)
             task.minApi.set(ext.minApi)
             task.sourceModulePath.set(project.path)
+            task.projectDirPath.set(project.projectDir.absolutePath)
+            task.buildDirPath.set(project.layout.buildDirectory.map { it.asFile.absolutePath })
             task.incrementalDex.set(effectiveIncrementalDex)
             task.deltaDex.set(effectiveDeltaDex)
             task.lazyFullMerge.set(isDeployRequested)
@@ -138,6 +153,14 @@ class FlashFtcPlugin : Plugin<Project> {
             task.adbPath.set(ext.adbPath)
             task.autoLaunchRobotController.set(ext.autoLaunchRobotController)
             task.compressPayload.set(effectiveCompress)
+            task.notifyDriverStation.set(effectiveNotifyDriverStation)
+            task.projectDirPath.set(project.projectDir.absolutePath)
+            task.rootProjectDirPath.set(project.rootProject.projectDir.absolutePath)
+            task.modulePath.set(project.path)
+            task.variant.set(ext.variant)
+            task.manifestFiles.set(emptyList())
+            task.resourceDirs.set(emptyList())
+            task.buildFiles.set(emptyList())
         }
 
         project.tasks.register("flashLoad") { task ->
@@ -181,6 +204,15 @@ class FlashFtcPlugin : Plugin<Project> {
             task.preferUsb.set(ext.preferUsb)
             task.serverPort.set(effectiveServerPort)
             task.adbPath.set(ext.adbPath)
+            task.notifyDriverStation.set(effectiveNotifyDriverStation)
+        }
+
+        project.tasks.register("flashInitIde", FlashInitIdeTask::class.java) { task ->
+            task.group = TASK_GROUP
+            task.description = "Generates one-click Android Studio / IntelliJ .run/*.run.xml Run Configurations for FlashFTC."
+            task.rootProjectDirPath.set(project.rootProject.projectDir.absolutePath)
+            task.modulePath.set(project.path)
+            task.overwriteExisting.set(effectiveOverwriteIde)
         }
 
         // For flash-only invocations (e.g. `./gradlew :TeamCode:flashDeploy` or `flashExportSpec`),
@@ -201,6 +233,11 @@ class FlashFtcPlugin : Plugin<Project> {
         }
 
         project.afterEvaluate {
+            // Auto-inject debugImplementation(runtimeCoordinate) so new FTC teams only need one line
+            // (`id 'com.flashftc'`), competition release APKs never bundle flashftc-runtime, and
+            // existing repos with explicit implementation/debugImplementation/api never get duplicates.
+            maybeAutoAddRuntime(project, ext)
+
             val variantName = ext.variant.get()
             val variantCap = variantName.replaceFirstChar { it.uppercaseChar() }
             val androidExt = project.extensions.findByName("android")
@@ -223,6 +260,12 @@ class FlashFtcPlugin : Plugin<Project> {
                 project = project,
                 variant = variantName,
                 hasKotlin = hasKotlin,
+            )
+            val manifestFilePaths = resolveManifestFiles(project, variantName)
+            val resourceDirPaths = resolveResourceDirs(project, variantName)
+            val buildFilePaths = BaseApkDriftDetector.resolveExistingBuildFiles(
+                rootProjectDir = project.rootProject.projectDir,
+                projectDir = project.projectDir,
             )
 
             val javaSrcCompat = resolveJavaCompatibility(javaCompileTask, androidExt, isSource = true)
@@ -264,6 +307,12 @@ class FlashFtcPlugin : Plugin<Project> {
                     } else {
                         task.classDirectories.from(kotlinCompileTask.outputs.files)
                     }
+                    val ktLibs = runCatching {
+                        kotlinCompileTask.javaClass.getMethod("getLibraries").invoke(kotlinCompileTask)
+                    }.getOrNull()
+                    if (ktLibs != null) {
+                        task.compileClasspath.from(ktLibs)
+                    }
                 }
 
                 if (javaCompileTask != null) {
@@ -277,11 +326,20 @@ class FlashFtcPlugin : Plugin<Project> {
                 if (sdkDir != null) {
                     task.androidSdkPath.set(sdkDir.absolutePath)
                 }
+                task.manifestFiles.set(manifestFilePaths)
+                task.resourceDirs.set(resourceDirPaths)
+                task.buildFiles.set(buildFilePaths)
             }
 
             exportSpecTask.configure { task ->
                 task.kotlinSourceDirs.set(ktSourceDirs)
                 task.javaSourceDirs.set(javaSourceDirs)
+                task.manifestFiles.set(manifestFilePaths)
+                task.resourceDirs.set(resourceDirPaths)
+                task.buildFiles.set(buildFilePaths)
+                task.driftManifestInputs.from(manifestFilePaths)
+                task.driftResourceInputs.from(resourceDirPaths)
+                task.driftBuildFileInputs.from(buildFilePaths)
                 task.javaSourceCompatibility.set(javaSrcCompat)
                 task.javaTargetCompatibility.set(javaTargetCompat)
                 task.jvmTarget.set(kotlinOptionsInfo.jvmTarget)
@@ -338,6 +396,104 @@ class FlashFtcPlugin : Plugin<Project> {
                 }
             }
         }
+    }
+
+    private fun maybeAutoAddRuntime(project: Project, ext: FlashFtcExtension) {
+        if (!ext.autoAddRuntime.get()) return
+        val debugImpl = project.configurations.findByName(DEBUG_IMPLEMENTATION_CONFIG) ?: return
+        if (hasFlashRuntimeDependency(project)) return
+
+        val coord = ext.runtimeCoordinate.get().trim()
+        if (coord.isEmpty()) return
+
+        project.dependencies.add(debugImpl.name, coord)
+        project.logger.info(
+            "FlashFTC: Auto-added {}('{}') to {} (excluded from release builds).",
+            debugImpl.name,
+            coord,
+            project.path,
+        )
+    }
+
+    private fun resolveManifestFiles(project: Project, variant: String): List<String> {
+        val candidates = LinkedHashSet<File>()
+        val androidExt = project.extensions.findByName("android")
+        if (androidExt != null) {
+            val sourceSets = runCatching {
+                androidExt.javaClass.getMethod("getSourceSets").invoke(androidExt)
+            }.getOrNull()
+            if (sourceSets != null) {
+                for (ssName in listOf("main", variant).distinct()) {
+                    val ss = runCatching {
+                        sourceSets.javaClass.getMethod("findByName", String::class.java).invoke(sourceSets, ssName)
+                    }.getOrNull() ?: continue
+                    val manifest = runCatching { ss.javaClass.getMethod("getManifest").invoke(ss) }.getOrNull()
+                    val srcFile = runCatching {
+                        manifest?.javaClass?.getMethod("getSrcFile")?.invoke(manifest) as? File
+                    }.getOrNull()
+                    if (srcFile != null) candidates.add(srcFile)
+                }
+            }
+        }
+        candidates.add(project.file("src/main/AndroidManifest.xml"))
+        if (variant.isNotBlank() && variant != "main") {
+            candidates.add(project.file("src/$variant/AndroidManifest.xml"))
+        }
+
+        val seen = LinkedHashSet<String>()
+        val out = ArrayList<String>()
+        for (file in candidates) {
+            if (!file.isFile) continue
+            val canonical = runCatching { file.canonicalPath }.getOrElse { file.absolutePath }
+            if (seen.add(canonical)) {
+                out.add(file.absolutePath)
+            }
+        }
+        return out
+    }
+
+    private fun resolveResourceDirs(project: Project, variant: String): List<String> {
+        val candidates = LinkedHashSet<File>()
+        val androidExt = project.extensions.findByName("android")
+        if (androidExt != null) {
+            val sourceSets = runCatching {
+                androidExt.javaClass.getMethod("getSourceSets").invoke(androidExt)
+            }.getOrNull()
+            if (sourceSets != null) {
+                for (ssName in listOf("main", variant).distinct()) {
+                    val ss = runCatching {
+                        sourceSets.javaClass.getMethod("findByName", String::class.java).invoke(sourceSets, ssName)
+                    }.getOrNull() ?: continue
+                    candidates.addAll(
+                        extractSrcDirsFromDirectorySet(
+                            runCatching { ss.javaClass.getMethod("getRes").invoke(ss) }.getOrNull()
+                        )
+                    )
+                    candidates.addAll(
+                        extractSrcDirsFromDirectorySet(
+                            runCatching { ss.javaClass.getMethod("getAssets").invoke(ss) }.getOrNull()
+                        )
+                    )
+                }
+            }
+        }
+        candidates.add(project.file("src/main/res"))
+        candidates.add(project.file("src/main/assets"))
+        if (variant.isNotBlank() && variant != "main") {
+            candidates.add(project.file("src/$variant/res"))
+            candidates.add(project.file("src/$variant/assets"))
+        }
+
+        val seen = LinkedHashSet<String>()
+        val out = ArrayList<String>()
+        for (dir in candidates) {
+            if (!dir.isDirectory) continue
+            val canonical = runCatching { dir.canonicalPath }.getOrElse { dir.absolutePath }
+            if (seen.add(canonical)) {
+                out.add(dir.absolutePath)
+            }
+        }
+        return out
     }
 
     private data class KotlinOptionsSnapshot(
@@ -647,6 +803,18 @@ class FlashFtcPlugin : Plugin<Project> {
         private const val TASK_GROUP = "flashftc"
         private const val FTC_RC_PROJECT_PATH = ":FtcRobotController"
         internal const val STABLE_APP_BUILD_TIME_LITERAL = "\"1970-01-01T00:00:00.000+0000\""
+        internal const val DEFAULT_PLUGIN_VERSION = "0.1.0"
+        internal const val RUNTIME_ARTIFACT_NAME = "flashftc-runtime"
+        internal const val DEBUG_IMPLEMENTATION_CONFIG = "debugImplementation"
+
+        private val RUNTIME_CHECK_CONFIGS = listOf(
+            "implementation",
+            "debugImplementation",
+            "api",
+            "debugApi",
+            "runtimeOnly",
+            "debugRuntimeOnly",
+        )
 
         private val FLASH_TASK_NAMES = setOf(
             "flashExportSpec",
@@ -656,12 +824,45 @@ class FlashFtcPlugin : Plugin<Project> {
             "flashStatus",
             "flashConnectWifi",
             "flashClear",
+            "flashInitIde",
         )
 
         private val DEPLOY_TASK_NAMES = setOf(
             "flashDeploy",
             "flashLoad",
         )
+
+        internal fun resolvePluginVersion(): String {
+            val fromResource = runCatching {
+                FlashFtcPlugin::class.java.classLoader
+                    ?.getResourceAsStream("META-INF/flashftc/plugin.properties")
+                    ?.use { input ->
+                        val props = Properties()
+                        props.load(input)
+                        props.getProperty("version")?.trim()
+                    }
+            }.getOrNull()?.takeIf { it.isNotEmpty() && !it.startsWith("\${") }
+            if (fromResource != null) return fromResource
+
+            val fromManifest = FlashFtcPlugin::class.java.`package`?.implementationVersion
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() }
+            if (fromManifest != null) return fromManifest
+
+            return DEFAULT_PLUGIN_VERSION
+        }
+
+        internal fun hasFlashRuntimeDependency(project: Project): Boolean {
+            val configs = LinkedHashSet<Configuration>()
+            for (cfgName in RUNTIME_CHECK_CONFIGS) {
+                val cfg = project.configurations.findByName(cfgName) ?: continue
+                configs.add(cfg)
+                configs.addAll(cfg.hierarchy)
+            }
+            return configs.any { cfg ->
+                cfg.dependencies.any { dep -> dep.name == RUNTIME_ARTIFACT_NAME }
+            }
+        }
 
         internal fun isFlashOnlyInvocation(taskNames: List<String>): Boolean {
             if (taskNames.isEmpty()) return false

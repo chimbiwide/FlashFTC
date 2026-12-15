@@ -13,6 +13,7 @@ import com.flashftc.protocol.FlashConstants
 import com.flashftc.protocol.FlashManifest
 import org.gradle.api.DefaultTask
 import org.gradle.api.file.DirectoryProperty
+import org.gradle.api.provider.ListProperty
 import org.gradle.api.provider.Property
 import org.gradle.api.tasks.Input
 import org.gradle.api.tasks.Internal
@@ -61,6 +62,7 @@ internal data class DeployExecutionOutcome(
     val fellBackFromDelta: Boolean,
     val staged: Boolean,
     val roundTripMs: Long,
+    val baseApkFingerprint: String? = null,
 )
 
 /**
@@ -82,6 +84,7 @@ internal object FlashDeployExecutor {
         forceReload: Boolean,
         compressOpt: Boolean?,
         autoLaunchRobotController: Boolean,
+        toast: Boolean = true,
         logInfo: (String) -> Unit = {},
         logWarn: (String) -> Unit = {},
         backendOverride: DexBackend? = null,
@@ -216,6 +219,7 @@ internal object FlashDeployExecutor {
                         fellBackFromDelta = false,
                         staged = false,
                         roundTripMs = elapsed,
+                        baseApkFingerprint = status.baseApkFingerprint,
                     )
                 }
             }
@@ -240,6 +244,7 @@ internal object FlashDeployExecutor {
                                 "sending full merged payload over keep-alive session..."
                         )
                     },
+                    toast = toast,
                 )
                 val elapsed = (System.nanoTime() - transferStart) / 1_000_000L
                 val (sentManifest, sentSize) = if (fellBack) {
@@ -267,6 +272,7 @@ internal object FlashDeployExecutor {
                 forceStop = forceStop,
                 forceReload = forceReload,
                 compress = compressOpt,
+                toast = toast,
             )
             val elapsed = (System.nanoTime() - transferStart) / 1_000_000L
             return DeployExecutionOutcome(
@@ -357,7 +363,14 @@ internal object FlashDeployExecutor {
             }
         }
 
-        return outcome
+        val resolvedFingerprint = outcome.baseApkFingerprint
+            ?: if (!outcome.staged && outcome.result.status != DeployStatus.ERROR) {
+                runCatching { transport.getStatus(device.serial).baseApkFingerprint }.getOrNull()
+            } else {
+                null
+            }
+
+        return outcome.copy(baseApkFingerprint = resolvedFingerprint)
     }
 }
 
@@ -420,6 +433,30 @@ abstract class FlashDeployTask : DefaultTask() {
     @get:Optional
     abstract val compressPayload: Property<String>
 
+    @get:Input
+    abstract val notifyDriverStation: Property<Boolean>
+
+    @get:Input
+    abstract val projectDirPath: Property<String>
+
+    @get:Input
+    abstract val rootProjectDirPath: Property<String>
+
+    @get:Input
+    abstract val modulePath: Property<String>
+
+    @get:Input
+    abstract val variant: Property<String>
+
+    @get:Input
+    abstract val manifestFiles: ListProperty<String>
+
+    @get:Input
+    abstract val resourceDirs: ListProperty<String>
+
+    @get:Input
+    abstract val buildFiles: ListProperty<String>
+
     @TaskAction
     fun deploy() {
         val totalStart = System.nanoTime()
@@ -456,6 +493,7 @@ abstract class FlashDeployTask : DefaultTask() {
             forceReload = forceReload.get(),
             compressOpt = compressOpt,
             autoLaunchRobotController = autoLaunchRobotController.get(),
+            toast = notifyDriverStation.get(),
             logInfo = { logger.lifecycle(it) },
             logWarn = { logger.warn(it) },
         )
@@ -497,8 +535,8 @@ abstract class FlashDeployTask : DefaultTask() {
         }
 
         logger.lifecycle("")
-        logger.lifecycle("⚡ FlashFTC Hot-Load [${device.displayName}]")
-        logger.lifecycle("   Status:   ${result.status} — ${result.message}")
+        logger.lifecycle("FlashFTC Hot-Load [${device.displayName}]")
+        logger.lifecycle("   Status:   ${result.status} -- ${result.message}")
         logger.lifecycle(
             "   Payload:  ${"%.1f".format(outcome.sentBytesSize / 1024.0)} KB $payloadKind (preIndexed=${manifest.preIndexed}, sha256=${manifest.sha256.take(12)})"
         )
@@ -513,6 +551,36 @@ abstract class FlashDeployTask : DefaultTask() {
         logger.lifecycle(
             "   Timing:   transfer+swap ${outcome.roundTripMs}ms ($wireMode, on-hub ${result.reloadTimeMs}ms$breakdown) | deploy total ${totalMs}ms"
         )
+
+        val baseApkFingerprint = outcome.baseApkFingerprint
+        if (result.status != DeployStatus.ERROR && !baseApkFingerprint.isNullOrBlank()) {
+            val driftEval = runCatching {
+                val buildSnapshots = DeltaStateStore.loadBuildSnapshots(payloadDir)
+                val snapshot = BaseApkDriftDetector.computeSnapshot(
+                    rootProjectDir = File(rootProjectDirPath.get()),
+                    projectDir = File(projectDirPath.get()),
+                    variant = variant.get(),
+                    dependenciesHash = buildSnapshots?.dependenciesHash.orEmpty(),
+                    pinnedClassHashes = buildSnapshots?.pinnedClassHashes.orEmpty(),
+                    configuredManifestFiles = manifestFiles.get(),
+                    configuredResourceDirs = resourceDirs.get(),
+                    configuredBuildFiles = buildFiles.get(),
+                )
+                BaseApkDriftDetector.evaluateAndUpdateBaseline(
+                    baselineFile = BaseApkDriftDetector.baselineFile(payloadDir),
+                    baseApkFingerprint = baseApkFingerprint,
+                    current = snapshot,
+                    checkBuildFiles = false,
+                )
+            }.getOrNull()
+
+            if (driftEval != null && driftEval.hasDrift) {
+                logger.warn("")
+                for (line in BaseApkDriftDetector.formatWarningLines(driftEval.reasons, modulePath.get())) {
+                    logger.warn(line)
+                }
+            }
+        }
         logger.lifecycle("")
 
         if (result.status == DeployStatus.ERROR) {
@@ -657,17 +725,17 @@ abstract class FlashConnectWifiTask : DefaultTask() {
                 connectImmediately = true,
             )
             if (connected != null) {
-                logger.lifecycle("⚡ FlashFTC Wi-Fi ADB enabled and connected: ${connected.displayName}")
+                logger.lifecycle("FlashFTC Wi-Fi ADB enabled and connected: ${connected.displayName}")
             } else {
                 logger.lifecycle(
-                    "⚡ FlashFTC enabled TCP/IP ADB on $address via USB. Connect your PC to the Control Hub Wi-Fi and run flashConnectWifi again."
+                    "FlashFTC enabled TCP/IP ADB on $address via USB. Connect your PC to the Control Hub Wi-Fi and run flashConnectWifi again."
                 )
             }
             return
         }
 
         val device = manager.connectWifi(wifiHost.get(), wifiPort.get())
-        logger.lifecycle("⚡ FlashFTC connected over Wi-Fi ADB: ${device.displayName}")
+        logger.lifecycle("FlashFTC connected over Wi-Fi ADB: ${device.displayName}")
     }
 }
 
@@ -705,6 +773,9 @@ abstract class FlashClearTask : DefaultTask() {
     @get:Optional
     abstract val adbPath: Property<String>
 
+    @get:Input
+    abstract val notifyDriverStation: Property<Boolean>
+
     @TaskAction
     fun clearHub() {
         val config = buildConnectionConfig(
@@ -727,10 +798,10 @@ abstract class FlashClearTask : DefaultTask() {
 
         transport.clearStaged(device.serial)
         try {
-            val result = transport.clear(device.serial)
-            logger.lifecycle("⚡ FlashFTC Clear [${device.displayName}]: ${result.status} — ${result.message}")
+            val result = transport.clear(device.serial, toast = notifyDriverStation.get())
+            logger.lifecycle("FlashFTC Clear [${device.displayName}]: ${result.status} -- ${result.message}")
         } catch (_: FlashServerUnreachableException) {
-            logger.lifecycle("⚡ FlashFTC Clear [${device.displayName}]: Cleared staged sdcard payload (RC runtime not currently running).")
+            logger.lifecycle("FlashFTC Clear [${device.displayName}]: Cleared staged sdcard payload (RC runtime not currently running).")
         }
     }
 }
