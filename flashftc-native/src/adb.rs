@@ -7,7 +7,7 @@
 use std::env;
 use std::fmt;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{Ipv4Addr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -122,11 +122,63 @@ impl AdbDevice {
         let clean_model = self
             .model
             .as_deref()
-            .map(|m| m.replace('_', " "))
-            .or_else(|| self.device.clone())
+            .map(format_device_model)
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.device.clone().filter(|s| !s.is_empty()))
             .unwrap_or_else(|| "Android Device".to_owned());
         format!("{}: {} ({clean_model})", self.transport, self.serial)
     }
+}
+
+/// Formats an ADB `host:devices-l` `model:` string for human display.
+///
+/// Android's `adbd` sanitizes spaces and punctuation (such as `.`) in `ro.product.model`
+/// into underscores (`"Control Hub v1.0"` -> `"Control_Hub_v1_0"`). This restores
+/// version-like underscore sequences (`v1_0` -> `v1.0`, `v2_1_3` -> `v2.1.3`) while
+/// converting word-separator underscores into spaces (`Pixel_7_Pro` -> `Pixel 7 Pro`).
+pub fn format_device_model(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let parts: Vec<&str> = trimmed.split('_').filter(|p| !p.is_empty()).collect();
+    if parts.is_empty() {
+        return String::new();
+    }
+
+    let mut out = String::with_capacity(trimmed.len());
+    let mut in_version_chain = false;
+
+    for (i, part) in parts.iter().enumerate() {
+        let is_all_digits = !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+        if i > 0 {
+            if in_version_chain && is_all_digits {
+                out.push('.');
+            } else {
+                out.push(' ');
+            }
+        }
+        out.push_str(part);
+
+        if is_version_head(part) {
+            in_version_chain = true;
+        } else if !(in_version_chain && is_all_digits) {
+            in_version_chain = false;
+        }
+    }
+    out
+}
+
+fn is_version_head(part: &str) -> bool {
+    let bytes = part.as_bytes();
+    if bytes.len() < 2 || !matches!(bytes[0], b'v' | b'V') {
+        return false;
+    }
+    let rest = &part[1..];
+    !rest.is_empty()
+        && rest
+            .split('.')
+            .all(|seg| !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_digit()))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -396,22 +448,47 @@ impl AdbClient {
     }
 
     pub fn resolve_target(&self, config: &ConnectionConfig) -> Result<AdbDevice, AdbError> {
+        self.resolve_target_inner(config, None)
+    }
+
+    /// Resolves the target Control Hub using an already-fetched `host:devices-l` list
+    /// to avoid a redundant ADB roundtrip (used by `flash doctor`).
+    pub fn resolve_target_with_devices(
+        &self,
+        config: &ConnectionConfig,
+        devices: Vec<AdbDevice>,
+    ) -> Result<AdbDevice, AdbError> {
+        self.resolve_target_inner(config, Some(devices))
+    }
+
+    fn resolve_target_inner(
+        &self,
+        config: &ConnectionConfig,
+        cached_devices: Option<Vec<AdbDevice>>,
+    ) -> Result<AdbDevice, AdbError> {
         match config.mode {
-            ConnectionMode::Serial => self.resolve_explicit_serial(config),
-            ConnectionMode::Usb => self.resolve_usb(),
-            ConnectionMode::Wifi => self.resolve_wifi(config, None),
-            ConnectionMode::Auto => self.resolve_auto(config),
+            ConnectionMode::Serial => self.resolve_explicit_serial(config, cached_devices),
+            ConnectionMode::Usb => self.resolve_usb(cached_devices),
+            ConnectionMode::Wifi => self.resolve_wifi(config, cached_devices),
+            ConnectionMode::Auto => self.resolve_auto(config, cached_devices),
         }
     }
 
-    fn resolve_explicit_serial(&self, config: &ConnectionConfig) -> Result<AdbDevice, AdbError> {
+    fn resolve_explicit_serial(
+        &self,
+        config: &ConnectionConfig,
+        cached_devices: Option<Vec<AdbDevice>>,
+    ) -> Result<AdbDevice, AdbError> {
         let target_serial = config.serial.as_deref().unwrap_or("").trim();
         if target_serial.is_empty() {
             return Err(AdbError::Connection(
                 "ConnectionMode::Serial requires a non-empty --serial value.".to_owned(),
             ));
         }
-        let mut devices = self.list_devices()?;
+        let mut devices = match cached_devices {
+            Some(d) => d,
+            None => self.list_devices()?,
+        };
         let mut matched = devices.iter().find(|d| d.serial == target_serial).cloned();
         if matched.as_ref().map(|d| !d.is_online()).unwrap_or(true) && target_serial.contains(':') {
             self.connect_wifi(target_serial)?;
@@ -433,8 +510,11 @@ impl AdbClient {
         Ok(dev)
     }
 
-    fn resolve_usb(&self) -> Result<AdbDevice, AdbError> {
-        let devices = self.list_devices()?;
+    fn resolve_usb(&self, cached_devices: Option<Vec<AdbDevice>>) -> Result<AdbDevice, AdbError> {
+        let devices = match cached_devices {
+            Some(d) => d,
+            None => self.list_devices()?,
+        };
         let online_usb: Vec<AdbDevice> = devices
             .iter()
             .filter(|d| d.transport == TransportType::Usb && d.is_online())
@@ -495,8 +575,15 @@ impl AdbClient {
             })
     }
 
-    fn resolve_auto(&self, config: &ConnectionConfig) -> Result<AdbDevice, AdbError> {
-        let devices = self.list_devices()?;
+    fn resolve_auto(
+        &self,
+        config: &ConnectionConfig,
+        cached_devices: Option<Vec<AdbDevice>>,
+    ) -> Result<AdbDevice, AdbError> {
+        let devices = match cached_devices {
+            Some(d) => d,
+            None => self.list_devices()?,
+        };
         let online_usb: Vec<AdbDevice> = devices
             .iter()
             .filter(|d| d.transport == TransportType::Usb && d.is_online())
@@ -585,10 +672,10 @@ impl AdbClient {
         } else {
             candidates.iter().collect()
         };
+        let pkg_cmd = build_fast_pkg_probe_cmd();
         for candidate in &search_order {
-            let cmd = format!("pm path {ROBOT_CONTROLLER_PACKAGE}");
-            if let Ok(out) = self.shell(&candidate.serial, &cmd) {
-                if out.contains("package:") {
+            if let Ok(out) = self.shell(&candidate.serial, &pkg_cmd) {
+                if is_rc_package_present(&out) {
                     return (*candidate).clone();
                 }
             }
@@ -597,65 +684,18 @@ impl AdbClient {
     }
 
     pub fn inspect_hub(&self, device: &AdbDevice) -> Result<HubInfo, AdbError> {
-        let script = [
-            "echo RELEASE=$(getprop ro.build.version.release)".to_owned(),
-            "echo SDK=$(getprop ro.build.version.sdk)".to_owned(),
-            "echo ABI=$(getprop ro.product.cpu.abi)".to_owned(),
-            "echo TCPPORT=$(getprop persist.adb.tcp.port)".to_owned(),
-            "echo SERVPORT=$(getprop service.adb.tcp.port)".to_owned(),
-            "echo WLAN=$(ip -f inet addr show wlan0 2>/dev/null | grep -oE 'inet [0-9.]+' | head -n1 | cut -d' ' -f2)".to_owned(),
-            format!("echo RCPKG=$(pm path {ROBOT_CONTROLLER_PACKAGE} 2>/dev/null | head -n1)"),
-            format!(
-                "echo RCPID=$(pidof {ROBOT_CONTROLLER_PACKAGE} 2>/dev/null || ps | grep {ROBOT_CONTROLLER_PACKAGE} | grep -v grep | head -n1 | awk '{{print $2}}')"
-            ),
-        ]
-        .join("; ");
-
+        let script = build_hub_inspect_script();
         let output = self.shell(&device.serial, &script)?;
-        let mut release = String::new();
-        let mut sdk_int = 0;
-        let mut abi = String::new();
-        let mut tcp_port: Option<u16> = None;
-        let mut serv_port: Option<u16> = None;
-        let mut wlan_ip: Option<String> = None;
-        let mut rc_installed = false;
-        let mut rc_pid: Option<u32> = None;
-
-        for line in output.lines() {
-            if let Some((k, v)) = line.split_once('=') {
-                let key = k.trim();
-                let val = v.trim();
-                match key {
-                    "RELEASE" => release = val.to_owned(),
-                    "SDK" => sdk_int = val.parse::<i32>().unwrap_or(0),
-                    "ABI" => abi = val.to_owned(),
-                    "TCPPORT" => tcp_port = val.parse::<u16>().ok().filter(|&p| p > 0),
-                    "SERVPORT" => serv_port = val.parse::<u16>().ok().filter(|&p| p > 0),
-                    "WLAN" if !val.is_empty() => wlan_ip = Some(val.to_owned()),
-                    "RCPKG" => rc_installed = val.starts_with("package:"),
-                    "RCPID" => {
-                        rc_pid = val
-                            .split_whitespace()
-                            .next()
-                            .and_then(|s| s.parse::<u32>().ok())
-                            .filter(|&p| p > 0);
-                    }
-                    _ => {}
+        let (mut info, needs_pm_fallback) = parse_hub_inspect_output(device, &output);
+        if needs_pm_fallback && !info.robot_controller_installed {
+            let pm_cmd = format!("pm path {ROBOT_CONTROLLER_PACKAGE} 2>/dev/null");
+            if let Ok(pm_out) = self.shell(&device.serial, &pm_cmd) {
+                if is_rc_package_present(&pm_out) {
+                    info.robot_controller_installed = true;
                 }
             }
         }
-
-        Ok(HubInfo {
-            device: device.clone(),
-            android_release: release,
-            sdk_int,
-            cpu_abi: abi,
-            wlan_ip,
-            adb_tcp_port: serv_port.or(tcp_port),
-            robot_controller_installed: rc_installed,
-            robot_controller_running: rc_pid.is_some(),
-            robot_controller_pid: rc_pid,
-        })
+        Ok(info)
     }
 
     pub fn enable_wifi_adb_from_usb(
@@ -670,9 +710,9 @@ impl AdbClient {
                 serial: Some(serial.to_owned()),
                 ..Default::default()
             };
-            self.resolve_explicit_serial(&cfg)?
+            self.resolve_explicit_serial(&cfg, None)?
         } else {
-            self.resolve_usb()?
+            self.resolve_usb(None)?
         };
 
         let info = self.inspect_hub(&usb_device)?;
@@ -1059,6 +1099,233 @@ fn is_host_port_serial(serial: &str) -> bool {
     false
 }
 
+const INSPECT_MARK_PROPS: &str = "__FLASH_PROPS__";
+const INSPECT_MARK_WLAN: &str = "__FLASH_WLAN__";
+const INSPECT_MARK_PID: &str = "__FLASH_PID__";
+const INSPECT_MARK_PS: &str = "__FLASH_PS__";
+const INSPECT_MARK_PKG: &str = "__FLASH_PKG__";
+const INSPECT_MARK_END: &str = "__FLASH_END__";
+
+fn build_fast_pkg_probe_cmd() -> String {
+    let pkg = ROBOT_CONTROLLER_PACKAGE;
+    format!(
+        "if command -v cmd >/dev/null 2>&1; then \
+         cmd package list packages {pkg} 2>/dev/null || pm path {pkg} 2>/dev/null; \
+         else pm path {pkg} 2>/dev/null; fi"
+    )
+}
+
+/// Builds a single POSIX / Android 7.1.2 (API 25 Toybox/Toolbox `sh`) compatible
+/// probe script for `inspect_hub`.
+///
+/// Calls `getprop` once instead of 5 forks, reads `ip -4 addr show wlan0` without
+/// `grep|head|cut` pipeline forks, and skips PackageManager lookup completely when
+/// `pidof` confirms the Robot Controller is already running (avoiding the ~930 ms
+/// ART JVM boot of `pm path` on Android 7.1.2). When stopped, prefers native Binder
+/// `cmd package list packages` and falls back to `pm path` only if `cmd` is unavailable.
+pub fn build_hub_inspect_script() -> String {
+    let pkg = ROBOT_CONTROLLER_PACKAGE;
+    let pkg_check = build_fast_pkg_probe_cmd();
+    format!(
+        "echo {INSPECT_MARK_PROPS}; getprop 2>/dev/null; \
+         echo {INSPECT_MARK_WLAN}; ip -4 addr show wlan0 2>/dev/null; \
+         if command -v pidof >/dev/null 2>&1; then \
+           echo {INSPECT_MARK_PID}; \
+           if pidof {pkg} 2>/dev/null; then \
+             echo {INSPECT_MARK_PKG}; echo running; \
+           else \
+             echo {INSPECT_MARK_PKG}; {pkg_check}; \
+           fi; \
+         else \
+           echo {INSPECT_MARK_PS}; ps 2>/dev/null; \
+           echo {INSPECT_MARK_PKG}; {pkg_check}; \
+         fi; \
+         echo {INSPECT_MARK_END}"
+    )
+}
+
+/// Checks whether `cmd package list packages` or `pm path` output confirms
+/// `com.qualcomm.ftcrobotcontroller` is installed.
+pub fn is_rc_package_present(output: &str) -> bool {
+    let exact_pkg_line = format!("package:{ROBOT_CONTROLLER_PACKAGE}");
+    for raw in output.lines() {
+        let line = raw.trim();
+        if line == exact_pkg_line || line.starts_with("package:/") {
+            return true;
+        }
+    }
+    false
+}
+
+/// Parses the delimited output of `build_hub_inspect_script()`.
+/// Returns `(HubInfo, needs_pm_fallback)` where `needs_pm_fallback` is `true` only
+/// when the fast check could not conclusively determine package installation state
+/// (for instance if `cmd package` reported an unsupported subcommand).
+pub fn parse_hub_inspect_output(device: &AdbDevice, output: &str) -> (HubInfo, bool) {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Section {
+        None,
+        Props,
+        Wlan,
+        Pid,
+        Ps,
+        Pkg,
+    }
+
+    let mut section = Section::None;
+    let mut release = String::new();
+    let mut sdk_int = 0;
+    let mut abi = String::new();
+    let mut tcp_port: Option<u16> = None;
+    let mut serv_port: Option<u16> = None;
+    let mut wlan_ip: Option<String> = None;
+    let mut rc_installed = false;
+    let mut rc_pid: Option<u32> = None;
+    let mut saw_running_marker = false;
+    let mut cmd_unsupported = false;
+    let exact_pkg_line = format!("package:{ROBOT_CONTROLLER_PACKAGE}");
+
+    for raw_line in output.lines() {
+        let line = raw_line.trim();
+        match line {
+            INSPECT_MARK_PROPS => {
+                section = Section::Props;
+                continue;
+            }
+            INSPECT_MARK_WLAN => {
+                section = Section::Wlan;
+                continue;
+            }
+            INSPECT_MARK_PID => {
+                section = Section::Pid;
+                continue;
+            }
+            INSPECT_MARK_PS => {
+                section = Section::Ps;
+                continue;
+            }
+            INSPECT_MARK_PKG => {
+                section = Section::Pkg;
+                continue;
+            }
+            INSPECT_MARK_END => {
+                section = Section::None;
+                continue;
+            }
+            _ => {}
+        }
+
+        if line.is_empty() {
+            continue;
+        }
+
+        match section {
+            Section::Props => {
+                if let Some(rest) = line.strip_prefix('[') {
+                    if let Some((key, val_part)) = rest.split_once("]: [") {
+                        if let Some(val) = val_part.strip_suffix(']') {
+                            let val = val.trim();
+                            match key {
+                                "ro.build.version.release" => release = val.to_owned(),
+                                "ro.build.version.sdk" => sdk_int = val.parse::<i32>().unwrap_or(0),
+                                "ro.product.cpu.abi" => abi = val.to_owned(),
+                                "persist.adb.tcp.port" => {
+                                    tcp_port = val.parse::<u16>().ok().filter(|&p| p > 0);
+                                }
+                                "service.adb.tcp.port" => {
+                                    serv_port = val.parse::<u16>().ok().filter(|&p| p > 0);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+            Section::Wlan => {
+                if wlan_ip.is_none() {
+                    wlan_ip = parse_wlan_ipv4(line);
+                }
+            }
+            Section::Pid => {
+                if rc_pid.is_none() {
+                    rc_pid = line
+                        .split_whitespace()
+                        .find_map(|tok| tok.parse::<u32>().ok().filter(|&p| p > 0));
+                }
+            }
+            Section::Ps => {
+                if rc_pid.is_none() {
+                    rc_pid = parse_ps_pid(line, ROBOT_CONTROLLER_PACKAGE);
+                }
+            }
+            Section::Pkg => {
+                if line == "running" {
+                    saw_running_marker = true;
+                } else if line == exact_pkg_line || line.starts_with("package:/") {
+                    rc_installed = true;
+                } else {
+                    let lower = line.to_ascii_lowercase();
+                    if lower.contains("unknown command") || lower.contains("can't find service") {
+                        cmd_unsupported = true;
+                    }
+                }
+            }
+            Section::None => {}
+        }
+    }
+
+    if rc_pid.is_some() {
+        rc_installed = true;
+    }
+
+    let needs_pm_fallback = !rc_installed && (cmd_unsupported || saw_running_marker);
+
+    (
+        HubInfo {
+            device: device.clone(),
+            android_release: release,
+            sdk_int,
+            cpu_abi: abi,
+            wlan_ip,
+            adb_tcp_port: serv_port.or(tcp_port),
+            robot_controller_installed: rc_installed,
+            robot_controller_running: rc_pid.is_some(),
+            robot_controller_pid: rc_pid,
+        },
+        needs_pm_fallback,
+    )
+}
+
+fn parse_wlan_ipv4(line: &str) -> Option<String> {
+    let mut tokens = line.split_whitespace();
+    while let Some(tok) = tokens.next() {
+        if tok == "inet" {
+            if let Some(addr_cidr) = tokens.next() {
+                let ip_str = addr_cidr.split('/').next().unwrap_or("");
+                if ip_str.parse::<Ipv4Addr>().is_ok() {
+                    return Some(ip_str.to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_ps_pid(line: &str, target_package: &str) -> Option<u32> {
+    let mut cols = line.split_whitespace();
+    let first = cols.next()?;
+    let second = cols.next()?;
+    let last = cols.last().unwrap_or(second);
+    if last != target_package {
+        return None;
+    }
+    second
+        .parse::<u32>()
+        .ok()
+        .or_else(|| first.parse::<u32>().ok())
+        .filter(|&p| p > 0)
+}
+
 fn format_devices(devices: &[AdbDevice]) -> String {
     if devices.is_empty() {
         return "<none>".to_owned();
@@ -1147,10 +1414,19 @@ impl FlashHttpClient {
     }
 
     pub fn clear(&self, serial: &str) -> Result<DeployResult, AdbError> {
+        self.clear_with_options(serial, true)
+    }
+
+    pub fn clear_with_options(&self, serial: &str, toast: bool) -> Result<DeployResult, AdbError> {
+        let path = if toast {
+            "/flash/clear"
+        } else {
+            "/flash/clear?toast=false"
+        };
         let resp = self.http_request_once(
             serial,
             "POST",
-            "/flash/clear",
+            path,
             None,
             &[],
             self.adb.read_timeout,
@@ -1188,6 +1464,18 @@ impl FlashHttpClient {
         force_stop: bool,
         force_reload: bool,
     ) -> Result<DeployResult, AdbError> {
+        self.deploy_with_options(serial, manifest, dex_bytes, force_stop, force_reload, true)
+    }
+
+    pub fn deploy_with_options(
+        &self,
+        serial: &str,
+        manifest: &FlashManifest,
+        dex_bytes: &[u8],
+        force_stop: bool,
+        force_reload: bool,
+        toast: bool,
+    ) -> Result<DeployResult, AdbError> {
         let manifest_json = manifest.to_json();
         let manifest_bytes = manifest_json.as_bytes();
         let len_hdr = encode_deploy_frame_header(manifest_bytes.len()).map_err(AdbError::Protocol)?;
@@ -1198,6 +1486,9 @@ impl FlashHttpClient {
         }
         if force_reload {
             query.push("force=true");
+        }
+        if !toast {
+            query.push("toast=false");
         }
         let path = if query.is_empty() {
             "/flash/deploy".to_owned()
@@ -2034,5 +2325,366 @@ emulator-5554          device product:sdk_gphone64 model:sdk_gphone64 device:emu
         assert_eq!(adb.resolve_target(&cfg).unwrap().serial, "de55d91bca8a7af5");
 
         server.join().unwrap();
+    }
+
+    #[test]
+    fn http_deploy_and_clear_append_toast_false_only_when_disabled() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let server = thread::spawn(move || {
+            let mut request_lines = Vec::new();
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                assert_eq!(read_mock_adb_cmd(&mut stream), "host:transport:hub1");
+                stream.write_all(b"OKAY").unwrap();
+                assert_eq!(read_mock_adb_cmd(&mut stream), "tcp:18345");
+                stream.write_all(b"OKAY").unwrap();
+
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                reader.read_line(&mut req_line).unwrap();
+                request_lines.push(req_line.trim().to_owned());
+
+                let mut content_len = 0usize;
+                loop {
+                    let mut hdr = String::new();
+                    reader.read_line(&mut hdr).unwrap();
+                    if hdr == "\r\n" || hdr.is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = hdr.split_once(':') {
+                        if k.trim().eq_ignore_ascii_case("content-length") {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                if content_len > 0 {
+                    let mut body = vec![0u8; content_len];
+                    reader.read_exact(&mut body).unwrap();
+                }
+
+                let resp_body = r#"{"status":"APPLIED","message":"ok"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+                stream.flush().unwrap();
+            }
+            request_lines
+        });
+
+        let http = FlashHttpClient::new(AdbClient::new("127.0.0.1", port), 18345);
+        let manifest = FlashManifest {
+            protocol_version: 1,
+            generation_id: "g1".into(),
+            sha256: "abc".into(),
+            dex_size_bytes: 3,
+            class_count: 1,
+            build_timestamp_ms: 0,
+            hot_reload_packages: vec!["org.firstinspires.ftc.teamcode".into()],
+            pinned_classes: vec![],
+            pinned_packages: vec![],
+            source_module: ":TeamCode".into(),
+            op_mode_classes: vec![],
+            registrar_classes: vec![],
+            before_reload_classes: vec![],
+            after_reload_classes: vec![],
+            hardware_classes: vec![],
+            pre_indexed: true,
+            delta_base_generation_id: None,
+            delta_base_sha256: None,
+            delta_depth: 0,
+            delta_class_count: 0,
+            panels_config_classes: vec![],
+            pedro_tuner_classes: vec![],
+            ftc_dashboard_config_classes: vec![],
+        };
+        http.deploy_with_options("hub1", &manifest, b"dex", true, false, false)
+            .unwrap();
+        http.deploy_with_options("hub1", &manifest, b"dex", false, false, true)
+            .unwrap();
+        http.clear_with_options("hub1", false).unwrap();
+
+        let lines = server.join().unwrap();
+        assert_eq!(lines[0], "POST /flash/deploy?forceStop=true&toast=false HTTP/1.1");
+        assert_eq!(lines[1], "POST /flash/deploy HTTP/1.1");
+        assert_eq!(lines[2], "POST /flash/clear?toast=false HTTP/1.1");
+    }
+
+    #[test]
+    fn formats_device_models_preserving_version_dots_and_word_spaces() {
+        assert_eq!(format_device_model("Control_Hub_v1_0"), "Control Hub v1.0");
+        assert_eq!(format_device_model("Control_Hub_v2_0"), "Control Hub v2.0");
+        assert_eq!(format_device_model("Control_Hub_v2_1"), "Control Hub v2.1");
+        assert_eq!(
+            format_device_model("Control_Hub_v2_1_3"),
+            "Control Hub v2.1.3"
+        );
+        assert_eq!(format_device_model("Control_Hub_V1_0"), "Control Hub V1.0");
+        assert_eq!(format_device_model("Pixel_7_Pro"), "Pixel 7 Pro");
+        assert_eq!(format_device_model("SM_G991U"), "SM G991U");
+        assert_eq!(format_device_model("Control_Hub_v1.0"), "Control Hub v1.0");
+        assert_eq!(format_device_model("Control Hub v1.0"), "Control Hub v1.0");
+        assert_eq!(
+            format_device_model("Control_Hub_v1.0_2"),
+            "Control Hub v1.0.2"
+        );
+        assert_eq!(
+            format_device_model("Control_Hub_v1_0_Beta"),
+            "Control Hub v1.0 Beta"
+        );
+        assert_eq!(format_device_model("v1_0"), "v1.0");
+        assert_eq!(format_device_model("moto_g_7"), "moto g 7");
+        assert_eq!(format_device_model(""), "");
+        assert_eq!(format_device_model("___"), "");
+
+        let hub = AdbDevice {
+            serial: "de55d91bca8a7af5".into(),
+            state: "device".into(),
+            transport: TransportType::Usb,
+            model: Some("Control_Hub_v1_0".into()),
+            product: Some("ch_v1_box".into()),
+            device: Some("rk3328_box".into()),
+            usb_port: Some("1-5.3".into()),
+            transport_id: Some("1".into()),
+        };
+        assert_eq!(
+            hub.display_name(),
+            "USB: de55d91bca8a7af5 (Control Hub v1.0)"
+        );
+    }
+
+    #[test]
+    fn hub_inspect_script_is_posix_safe_and_avoids_bashisms() {
+        let script = build_hub_inspect_script();
+        assert!(script.contains(INSPECT_MARK_PROPS));
+        assert!(script.contains(INSPECT_MARK_WLAN));
+        assert!(script.contains(INSPECT_MARK_PID));
+        assert!(script.contains(INSPECT_MARK_PS));
+        assert!(script.contains(INSPECT_MARK_PKG));
+        assert!(script.contains(INSPECT_MARK_END));
+        assert!(script.contains(ROBOT_CONTROLLER_PACKAGE));
+        assert!(script.contains("ip -4 addr show wlan0"));
+        assert!(script.contains("command -v pidof"));
+        assert!(script.contains("cmd package list packages"));
+        // Verify zero bashisms (must run on Android 7.1.2 API 25 Toybox/mksh `sh`)
+        for bashism in ["[[", "((", "<<<", "&>", "local ", "function ", "source "] {
+            assert!(
+                !script.contains(bashism),
+                "batched inspect script must not contain bashism '{bashism}'"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_batched_hub_inspect_output_across_running_stopped_ps_and_fallback_cases() {
+        let dev = AdbDevice {
+            serial: "de55d91bca8a7af5".into(),
+            state: "device".into(),
+            transport: TransportType::Usb,
+            model: Some("Control_Hub_v1_0".into()),
+            product: Some("ch_v1_box".into()),
+            device: Some("rk3328_box".into()),
+            usb_port: Some("1-5.3".into()),
+            transport_id: Some("1".into()),
+        };
+
+        // 1. Live Android 7.1.2 Control Hub with Robot Controller running (fast path, no pm path)
+        let running_out = "\
+__FLASH_PROPS__\r\n\
+[persist.adb.tcp.port]: [5555]\r\n\
+[ro.build.version.release]: [7.1.2]\r\n\
+[ro.build.version.sdk]: [25]\r\n\
+[ro.product.cpu.abi]: [arm64-v8a]\r\n\
+[service.adb.tcp.port]: []\r\n\
+__FLASH_WLAN__\r\n\
+3: wlan0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500\r\n\
+    inet 192.168.43.1/24 brd 192.168.43.255 scope global wlan0\r\n\
+__FLASH_PID__\r\n\
+11935\r\n\
+__FLASH_PKG__\r\n\
+running\r\n\
+__FLASH_END__\r\n";
+        let (info, fallback) = parse_hub_inspect_output(&dev, running_out);
+        assert!(!fallback);
+        assert_eq!(info.android_release, "7.1.2");
+        assert_eq!(info.sdk_int, 25);
+        assert_eq!(info.cpu_abi, "arm64-v8a");
+        assert_eq!(info.wlan_ip.as_deref(), Some("192.168.43.1"));
+        assert_eq!(info.adb_tcp_port, Some(5555));
+        assert!(info.robot_controller_installed);
+        assert!(info.robot_controller_running);
+        assert_eq!(info.robot_controller_pid, Some(11935));
+
+        // 2. Installed but stopped (`pidof` empty, `cmd package list packages` confirms exact package)
+        let stopped_out = "\
+__FLASH_PROPS__\n\
+[ro.build.version.release]: [7.1.2]\n\
+[ro.build.version.sdk]: [25]\n\
+[ro.product.cpu.abi]: [arm64-v8a]\n\
+[service.adb.tcp.port]: [5555]\n\
+__FLASH_WLAN__\n\
+__FLASH_PID__\n\
+__FLASH_PKG__\n\
+package:com.qualcomm.ftcrobotcontroller.helper\n\
+package:com.qualcomm.ftcrobotcontroller\n\
+__FLASH_END__\n";
+        let (info2, fallback2) = parse_hub_inspect_output(&dev, stopped_out);
+        assert!(!fallback2);
+        assert_eq!(info2.wlan_ip, None);
+        assert_eq!(info2.adb_tcp_port, Some(5555));
+        assert!(info2.robot_controller_installed);
+        assert!(!info2.robot_controller_running);
+        assert_eq!(info2.robot_controller_pid, None);
+
+        // 3. Prefix-only package does NOT false-positive as installed
+        let prefix_only_out = "\
+__FLASH_PROPS__\n\
+__FLASH_WLAN__\n\
+__FLASH_PID__\n\
+__FLASH_PKG__\n\
+package:com.qualcomm.ftcrobotcontroller.other\n\
+__FLASH_END__\n";
+        let (info3, fallback3) = parse_hub_inspect_output(&dev, prefix_only_out);
+        assert!(!fallback3);
+        assert!(!info3.robot_controller_installed);
+        assert!(!info3.robot_controller_running);
+
+        // 4. Legacy `ps` fallback + multiline `pidof` / `pm path` output
+        let ps_out = "\
+__FLASH_PROPS__\n\
+[ro.build.version.release]: [6.0.1]\n\
+[ro.build.version.sdk]: [23]\n\
+[ro.product.cpu.abi]: [armeabi-v7a]\n\
+__FLASH_WLAN__\n\
+    inet 10.0.0.12/24 scope global wlan0\n\
+__FLASH_PS__\n\
+USER      PID   PPID  VSIZE  RSS   WCHAN              PC  NAME\n\
+u0_a17    955   147   1545692 39940 SyS_epoll_ 0000000000 S org.firstinspires.ftc.ftcaccesspointservice\n\
+u0_a57    4321  147   2530428 188256 futex_wait 0000000000 S com.qualcomm.ftcrobotcontroller\n\
+__FLASH_PKG__\n\
+package:/data/app/com.qualcomm.ftcrobotcontroller-1/base.apk\n\
+__FLASH_END__\n";
+        let (info4, fallback4) = parse_hub_inspect_output(&dev, ps_out);
+        assert!(!fallback4);
+        assert_eq!(info4.android_release, "6.0.1");
+        assert_eq!(info4.sdk_int, 23);
+        assert_eq!(info4.wlan_ip.as_deref(), Some("10.0.0.12"));
+        assert!(info4.robot_controller_installed);
+        assert!(info4.robot_controller_running);
+        assert_eq!(info4.robot_controller_pid, Some(4321));
+
+        // 5. Multiline pidof output extracts first valid PID
+        let multi_pid_out = "\
+__FLASH_PID__\n\
+  777\n\
+  888 999\n\
+__FLASH_PKG__\n\
+running\n\
+__FLASH_END__\n";
+        let (info5, fallback5) = parse_hub_inspect_output(&dev, multi_pid_out);
+        assert!(!fallback5);
+        assert_eq!(info5.robot_controller_pid, Some(777));
+        assert!(info5.robot_controller_installed);
+
+        // 6. `cmd` returning "Unknown command" requests `pm path` fallback
+        let cmd_err_out = "\
+__FLASH_PID__\n\
+__FLASH_PKG__\n\
+Unknown command: list\n\
+__FLASH_END__\n";
+        let (info6, fallback6) = parse_hub_inspect_output(&dev, cmd_err_out);
+        assert!(fallback6);
+        assert!(!info6.robot_controller_installed);
+
+        // 7. `running` marker with empty `pidof` does NOT false-positive; requests fallback
+        let empty_running_out = "\
+__FLASH_PID__\n\
+__FLASH_PKG__\n\
+running\n\
+__FLASH_END__\n";
+        let (info7, fallback7) = parse_hub_inspect_output(&dev, empty_running_out);
+        assert!(fallback7);
+        assert!(!info7.robot_controller_installed);
+    }
+
+    #[test]
+    fn inspect_hub_runs_single_batched_shell_call_and_only_falls_back_to_pm_when_needed() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let server = thread::spawn(move || {
+            let mut shell_cmds = Vec::new();
+            // Call 1: healthy running hub -> single shell roundtrip!
+            {
+                let (mut stream, _) = listener.accept().unwrap();
+                assert_eq!(read_mock_adb_cmd(&mut stream), "host:transport:hub1");
+                stream.write_all(b"OKAY").unwrap();
+                let cmd = read_mock_adb_cmd(&mut stream);
+                shell_cmds.push(cmd);
+                stream
+                    .write_all(
+                        b"OKAY__FLASH_PROPS__\n[ro.build.version.release]: [7.1.2]\n[ro.build.version.sdk]: [25]\n[ro.product.cpu.abi]: [arm64-v8a]\n__FLASH_WLAN__\n    inet 192.168.43.1/24 scope global wlan0\n__FLASH_PID__\n1234\n__FLASH_PKG__\nrunning\n__FLASH_END__\n",
+                    )
+                    .unwrap();
+            }
+            // Call 2: cmd unsupported -> triggers pm path fallback (2 shell calls total)
+            {
+                let (mut stream, _) = listener.accept().unwrap();
+                assert_eq!(read_mock_adb_cmd(&mut stream), "host:transport:hub1");
+                stream.write_all(b"OKAY").unwrap();
+                let cmd = read_mock_adb_cmd(&mut stream);
+                shell_cmds.push(cmd);
+                stream
+                    .write_all(
+                        b"OKAY__FLASH_PROPS__\n[ro.build.version.release]: [7.0]\n__FLASH_PID__\n__FLASH_PKG__\nUnknown command: list\n__FLASH_END__\n",
+                    )
+                    .unwrap();
+            }
+            {
+                let (mut stream, _) = listener.accept().unwrap();
+                assert_eq!(read_mock_adb_cmd(&mut stream), "host:transport:hub1");
+                stream.write_all(b"OKAY").unwrap();
+                let cmd = read_mock_adb_cmd(&mut stream);
+                shell_cmds.push(cmd);
+                stream
+                    .write_all(b"OKAYpackage:/data/app/com.qualcomm.ftcrobotcontroller-1/base.apk\n")
+                    .unwrap();
+            }
+            shell_cmds
+        });
+
+        let dev = AdbDevice {
+            serial: "hub1".into(),
+            state: "device".into(),
+            transport: TransportType::Usb,
+            model: Some("Control_Hub_v1_0".into()),
+            product: None,
+            device: None,
+            usb_port: Some("1-1".into()),
+            transport_id: Some("1".into()),
+        };
+
+        let adb = AdbClient::new("127.0.0.1", port);
+        let fast = adb.inspect_hub(&dev).unwrap();
+        assert!(fast.robot_controller_installed);
+        assert!(fast.robot_controller_running);
+        assert_eq!(fast.robot_controller_pid, Some(1234));
+        assert_eq!(fast.wlan_ip.as_deref(), Some("192.168.43.1"));
+
+        let fallback = adb.inspect_hub(&dev).unwrap();
+        assert!(fallback.robot_controller_installed);
+        assert!(!fallback.robot_controller_running);
+
+        let cmds = server.join().unwrap();
+        assert_eq!(cmds.len(), 3);
+        assert!(cmds[0].starts_with("shell:echo __FLASH_PROPS__"));
+        assert!(cmds[1].starts_with("shell:echo __FLASH_PROPS__"));
+        assert_eq!(
+            cmds[2],
+            format!("shell:pm path {ROBOT_CONTROLLER_PACKAGE} 2>/dev/null")
+        );
     }
 }

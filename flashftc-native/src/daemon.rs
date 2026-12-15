@@ -22,6 +22,7 @@ use std::os::unix::process::CommandExt;
 use crate::adb::home_dir;
 use crate::json::{parse_json, JsonValue};
 use crate::protocol::DeployResult;
+use crate::term::Style;
 
 const MAX_IPC_LINE_BYTES: usize = 16 * 1024 * 1024;
 const DEFAULT_CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
@@ -102,6 +103,7 @@ pub struct DaemonDeployRequest {
     pub force_stop: bool,
     pub force_reload: bool,
     pub compress: String,
+    pub toast: Option<bool>,
 }
 
 impl DaemonDeployRequest {
@@ -119,6 +121,7 @@ impl DaemonDeployRequest {
             ("forceStop", JsonValue::from(self.force_stop)),
             ("forceReload", JsonValue::from(self.force_reload)),
             ("compress", JsonValue::from(self.compress.clone())),
+            ("toast", JsonValue::from(self.toast)),
         ])
         .to_json_string()
     }
@@ -154,6 +157,7 @@ pub struct DaemonDeployResponse {
     pub hub_reload_ms: i64,
     pub dashboard_refresh_ms: i64,
     pub refreshed_dashboards: Vec<String>,
+    pub warnings: Vec<String>,
     pub total_ms: i64,
     pub error: Option<String>,
     pub error_code: Option<String>,
@@ -216,6 +220,7 @@ impl DaemonDeployResponse {
             hub_reload_ms: v.get_i64("hubReloadMs").unwrap_or(0),
             dashboard_refresh_ms,
             refreshed_dashboards,
+            warnings: v.get_string_vec("warnings"),
             total_ms: v.get_i64("totalMs").unwrap_or(0),
             error: v.get_str("error").map(ToOwned::to_owned),
             error_code: v.get_str("errorCode").map(ToOwned::to_owned),
@@ -881,7 +886,7 @@ pub fn ensure_project_spec(project: &FtcProject, verbose: bool) -> Result<PathBu
 
     let task = format!("{}:flashExportSpec", project.module_path);
     eprintln!(
-        "⚡ Bootstrapping FlashFTC project spec ({task}) — one-time Gradle export..."
+        "Bootstrapping FlashFTC project spec ({task}) - one-time Gradle export..."
     );
 
     let mut cmd = Command::new(&gradlew);
@@ -952,9 +957,18 @@ pub fn format_dashboard_telemetry(
     }
 }
 
-/// Formats the crisp single-line FlashFTC deploy summary:
-/// `⚡ FlashFTC [USB: de55d91bca8a7af5] DELTA APPLIED in 148ms (src 2ms | kotlinc 68ms | d8 12ms | adb 8ms | hub 21ms) — 6.4 KB, 12 OpModes`
+/// Formats the crisp single-line FlashFTC deploy summary (plain ASCII, zero ANSI escapes):
+/// `FlashFTC [USB: de55d91bca8a7af5] DELTA APPLIED in 148ms (src 2ms | kotlinc 68ms | d8 12ms | adb 8ms | hub 21ms) - 6.4 KB, 12 OpModes`
 pub fn format_deploy_summary(resp: &DaemonDeployResponse, wall_ms: u64) -> String {
+    format_deploy_summary_styled(resp, wall_ms, Style::plain())
+}
+
+/// Formats the single-line FlashFTC deploy summary with subtle ANSI styling when `style.enabled`.
+pub fn format_deploy_summary_styled(
+    resp: &DaemonDeployResponse,
+    wall_ms: u64,
+    style: Style,
+) -> String {
     let device_tag = if !resp.transport.is_empty() && !resp.serial.is_empty() {
         format!("{}: {}", resp.transport, resp.serial)
     } else if !resp.device.is_empty() {
@@ -974,6 +988,14 @@ pub fn format_deploy_summary(resp: &DaemonDeployResponse, wall_ms: u64) -> Strin
         format!("FULL {status_upper} (fallback)")
     } else {
         format!("FULL {status_upper}")
+    };
+
+    let styled_status = match status_upper.as_str() {
+        "APPLIED" => style.bold_green(&mode_and_status),
+        "UNCHANGED" => style.green(&mode_and_status),
+        "QUEUED" => style.bold_yellow(&mode_and_status),
+        "ERROR" | "DELTA_BASE_MISMATCH" => style.bold_red(&mode_and_status),
+        _ => style.bold(&mode_and_status),
     };
 
     let shown_total_ms = if resp.total_ms > 0 {
@@ -1015,19 +1037,55 @@ pub fn format_deploy_summary(resp: &DaemonDeployResponse, wall_ms: u64) -> Strin
         ""
     };
 
+    let styled_device = style.cyan(&format!("[{device_tag}]"));
+    let styled_stages = style.dim(&format!("({})", stages.join(" | ")));
+
     if status_upper == "UNCHANGED" {
         format!(
-            "⚡ FlashFTC [{device_tag}] UNCHANGED in {shown_total_ms}ms ({}) — {} {op_word}",
-            stages.join(" | "),
+            "FlashFTC {styled_device} {styled_status} in {shown_total_ms}ms {styled_stages} - {} {op_word}",
             resp.op_mode_count,
         )
     } else {
         format!(
-            "⚡ FlashFTC [{device_tag}] {mode_and_status} in {shown_total_ms}ms ({}) — {kb:.1} KB{wire_tag}, {} {op_word}",
-            stages.join(" | "),
+            "FlashFTC {styled_device} {styled_status} in {shown_total_ms}ms {styled_stages} - {kb:.1} KB{wire_tag}, {} {op_word}",
             resp.op_mode_count,
         )
     }
+}
+
+/// Formats base-APK drift warnings returned by `flashd` as a crisp, high-visibility plain-ASCII
+/// block right below the deploy line. Returns `None` when `warnings` is empty.
+pub fn format_warnings_block(
+    warnings: &[String],
+    module_path: &str,
+    style: Style,
+) -> Option<String> {
+    if warnings.is_empty() {
+        return None;
+    }
+    let clean_module = if module_path.trim().is_empty() {
+        ":TeamCode"
+    } else {
+        module_path.trim()
+    };
+    let mut out = String::new();
+    out.push_str(&style.bold_yellow(
+        "WARNING: Full APK reinstall required (changes below cannot be hot-reloaded):",
+    ));
+    for w in warnings {
+        let trimmed = w.trim();
+        if !trimmed.is_empty() {
+            out.push('\n');
+            out.push_str(&format!("  {} {}", style.yellow("-"), style.yellow(trimmed)));
+        }
+    }
+    out.push('\n');
+    out.push_str(&format!(
+        "  {} ./gradlew {clean_module}:installDebug  {}",
+        style.bold("-> Run:"),
+        style.dim("(or Run in Android Studio)"),
+    ));
+    Some(out)
 }
 
 #[cfg(test)]
@@ -1067,6 +1125,7 @@ mod tests {
             hub_reload_ms: 21,
             dashboard_refresh_ms: 0,
             refreshed_dashboards: vec![],
+            warnings: vec![],
             total_ms: 148,
             error: None,
             error_code: None,
@@ -1076,7 +1135,7 @@ mod tests {
         let line = format_deploy_summary(&resp, 150);
         assert_eq!(
             line,
-            "⚡ FlashFTC [USB: de55d91bca8a7af5] DELTA APPLIED in 148ms (src 2ms | kotlinc 68ms | d8 12ms | adb 8ms | hub 21ms) — 6.4 KB, 12 OpModes"
+            "FlashFTC [USB: de55d91bca8a7af5] DELTA APPLIED in 148ms (src 2ms | kotlinc 68ms | d8 12ms | adb 8ms | hub 21ms) - 6.4 KB, 12 OpModes"
         );
 
         let mut with_dash = resp;
@@ -1089,7 +1148,7 @@ mod tests {
         let dash_line = format_deploy_summary(&with_dash, 150);
         assert_eq!(
             dash_line,
-            "⚡ FlashFTC [USB: de55d91bca8a7af5] DELTA APPLIED in 148ms (src 2ms | kotlinc 68ms | d8 12ms | adb 8ms | hub 21ms | dash 4ms [Panels(3), Pedro(4), FtcDashboard(2)]) — 6.4 KB, 12 OpModes"
+            "FlashFTC [USB: de55d91bca8a7af5] DELTA APPLIED in 148ms (src 2ms | kotlinc 68ms | d8 12ms | adb 8ms | hub 21ms | dash 4ms [Panels(3), Pedro(4), FtcDashboard(2)]) - 6.4 KB, 12 OpModes"
         );
     }
 
@@ -1110,6 +1169,40 @@ mod tests {
         let parsed_nested = DaemonDeployResponse::from_json_value(&nested_only).unwrap();
         assert_eq!(parsed_nested.dashboard_refresh_ms, 3);
         assert_eq!(parsed_nested.refreshed_dashboards, vec!["FtcDashboard(1)"]);
+        assert!(parsed_nested.warnings.is_empty());
+    }
+
+    #[test]
+    fn daemon_deploy_response_parses_warnings_and_formats_warning_block() {
+        let raw = parse_json(
+            r#"{"ok":true,"status":"APPLIED","message":"ok","warnings":["@Pinned class changed: org.firstinspires.ftc.teamcode.PoseStorage","res/ or assets/ changed: src/main/res/raw/readme.md"]}"#,
+        )
+        .unwrap();
+        let parsed = DaemonDeployResponse::from_json_value(&raw).unwrap();
+        assert_eq!(parsed.warnings.len(), 2);
+        assert!(parsed.warnings[0].contains("PoseStorage"));
+        assert!(parsed.warnings[1].contains("readme.md"));
+
+        assert!(format_warnings_block(&[], ":TeamCode", Style::plain()).is_none());
+
+        let plain = format_warnings_block(&parsed.warnings, ":TeamCode", Style::plain()).unwrap();
+        assert!(!plain.contains('\x1b'));
+        assert!(plain.contains("WARNING: Full APK reinstall required"));
+        assert!(plain.contains("PoseStorage"));
+        assert!(plain.contains("./gradlew :TeamCode:installDebug"));
+
+        let ansi = format_warnings_block(&parsed.warnings, ":TeamCode", Style::ansi()).unwrap();
+        assert!(ansi.contains("\x1b[1;33m"));
+        assert!(ansi.contains("PoseStorage"));
+
+        let mut req = DaemonDeployRequest {
+            project_dir: "/tmp/proj".into(),
+            toast: Some(false),
+            ..Default::default()
+        };
+        assert!(req.to_json().contains("\"toast\":false"));
+        req.toast = None;
+        assert!(req.to_json().contains("\"toast\":null"));
     }
 
     #[test]
@@ -1220,6 +1313,7 @@ mod tests {
             hub_reload_ms: 0,
             dashboard_refresh_ms: 0,
             refreshed_dashboards: vec![],
+            warnings: vec![],
             total_ms: 3,
             error: None,
             error_code: None,

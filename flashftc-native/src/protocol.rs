@@ -280,6 +280,7 @@ pub struct RuntimeStatus {
     pub base_apk_fingerprint: Option<String>,
     pub loaded_op_modes: Vec<OpModeInfo>,
     pub last_error: Option<String>,
+    pub active_warning: Option<String>,
     pub delta_depth: i64,
     pub detected_dashboards: Vec<String>,
 }
@@ -309,6 +310,11 @@ impl RuntimeStatus {
             base_apk_fingerprint: v.get_str("baseApkFingerprint").map(ToOwned::to_owned),
             loaded_op_modes,
             last_error: v.get_str("lastError").map(ToOwned::to_owned),
+            active_warning: v
+                .get_str("activeWarning")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned),
             delta_depth: v.get_i64("deltaDepth").unwrap_or(0),
             detected_dashboards: v.get_string_vec("detectedDashboards"),
         })
@@ -499,5 +505,36 @@ mod tests {
         // Backward compatibility when dashboard fields are omitted
         let legacy_status = RuntimeStatus::from_json(r#"{"hotLoaded":false}"#).unwrap();
         assert!(legacy_status.detected_dashboards.is_empty());
+        assert_eq!(legacy_status.active_warning, None);
+    }
+
+    #[test]
+    fn runtime_status_parses_active_warning_and_handles_null_blank_or_absent() {
+        let active_json = r#"{"hotLoaded":false,"runtimeVersion":"0.1.0","activeWarning":"FlashFTC hot-load error: Unsupported Content-Encoding: br"}"#;
+        let st = RuntimeStatus::from_json(active_json).unwrap();
+        assert_eq!(
+            st.active_warning.as_deref(),
+            Some("FlashFTC hot-load error: Unsupported Content-Encoding: br")
+        );
+
+        let null_json = r#"{"hotLoaded":false,"activeWarning":null}"#;
+        assert_eq!(
+            RuntimeStatus::from_json(null_json).unwrap().active_warning,
+            None
+        );
+
+        let blank_json = r#"{"hotLoaded":false,"activeWarning":"   "}"#;
+        assert_eq!(
+            RuntimeStatus::from_json(blank_json).unwrap().active_warning,
+            None
+        );
+
+        let omitted_json = r#"{"hotLoaded":true,"runtimeVersion":"0.1.0"}"#;
+        assert_eq!(
+            RuntimeStatus::from_json(omitted_json)
+                .unwrap()
+                .active_warning,
+            None
+        );
     }
 }

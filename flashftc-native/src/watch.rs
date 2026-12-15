@@ -12,10 +12,11 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::daemon::{
-    ensure_project_spec, format_dashboard_telemetry, format_deploy_summary, DaemonClient,
-    DaemonDeployRequest, DaemonError, FtcProject,
+    ensure_project_spec, format_dashboard_telemetry, format_deploy_summary_styled,
+    format_warnings_block, DaemonClient, DaemonDeployRequest, DaemonError, FtcProject,
 };
 use crate::json::parse_json;
+use crate::term::Style;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FileStamp {
@@ -179,7 +180,7 @@ pub fn run_watch_loop(
     let mut last_snapshot = snapshot_sources(&watch_roots);
 
     println!(
-        "⚡ FlashFTC Watch active ({} source files across {} root{}, poll={}ms, debounce={}ms, Ctrl+C to stop)",
+        "FlashFTC Watch active ({} source files across {} root{}, poll={}ms, debounce={}ms, Ctrl+C to stop)",
         last_snapshot.len(),
         watch_roots.len(),
         if watch_roots.len() == 1 { "" } else { "s" },
@@ -191,7 +192,7 @@ pub fn run_watch_loop(
     }
 
     if !opts.no_initial {
-        trigger_deploy(daemon, &req, "initial", opts.verbose);
+        trigger_deploy(daemon, &req, &project.module_path, "initial", opts.verbose);
     }
 
     let poll_sleep = opts.interval.max(Duration::from_millis(10));
@@ -230,16 +231,24 @@ pub fn run_watch_loop(
         }
 
         let summary = pending.summary(&project.module_dir);
-        trigger_deploy(daemon, &req, &summary, opts.verbose);
+        trigger_deploy(daemon, &req, &project.module_path, &summary, opts.verbose);
     }
 }
 
-fn trigger_deploy(daemon: &DaemonClient, req: &DaemonDeployRequest, reason: &str, verbose: bool) {
+fn trigger_deploy(
+    daemon: &DaemonClient,
+    req: &DaemonDeployRequest,
+    module_path: &str,
+    reason: &str,
+    verbose: bool,
+) {
     let t0 = Instant::now();
+    let style = Style::detect_stdout();
+    let err_style = Style::detect_stderr();
     // Auto-revive daemon if it idled out during a long coding session
     if daemon.ping().is_err() {
         if let Err(e) = daemon.ensure_running() {
-            eprintln!("[watch] flashd unavailable: {e}");
+            eprintln!("[watch] {} {e}", err_style.red("flashd unavailable:"));
             return;
         }
     }
@@ -249,9 +258,12 @@ fn trigger_deploy(daemon: &DaemonClient, req: &DaemonDeployRequest, reason: &str
             if resp.ok {
                 println!(
                     "[{}] {}",
-                    reason,
-                    format_deploy_summary(&resp, wall_ms)
+                    style.dim(reason),
+                    format_deploy_summary_styled(&resp, wall_ms, style)
                 );
+                if let Some(warn_block) = format_warnings_block(&resp.warnings, module_path, style) {
+                    println!("{warn_block}");
+                }
                 if verbose {
                     if let Some(dr) = &resp.deploy_result {
                         let dash_extra = format_dashboard_telemetry(
@@ -261,13 +273,16 @@ fn trigger_deploy(daemon: &DaemonClient, req: &DaemonDeployRequest, reason: &str
                         .map(|d| format!(" {d}"))
                         .unwrap_or_default();
                         println!(
-                            "   hub detail: write={}ms cl={}ms scan={}ms swap={}ms notify={}ms{dash_extra} (depth={})",
-                            dr.dex_write_ms,
-                            dr.class_loader_ms,
-                            dr.scan_ms,
-                            dr.swap_ms,
-                            dr.notify_ms,
-                            dr.delta_depth,
+                            "   {}",
+                            style.dim(&format!(
+                                "hub detail: write={}ms cl={}ms scan={}ms swap={}ms notify={}ms{dash_extra} (depth={})",
+                                dr.dex_write_ms,
+                                dr.class_loader_ms,
+                                dr.scan_ms,
+                                dr.swap_ms,
+                                dr.notify_ms,
+                                dr.delta_depth,
+                            ))
                         );
                     }
                 }
@@ -277,7 +292,10 @@ fn trigger_deploy(daemon: &DaemonClient, req: &DaemonDeployRequest, reason: &str
                     .as_deref()
                     .filter(|s| !s.is_empty())
                     .unwrap_or(&resp.message);
-                eprintln!("[{reason}] ❌ FlashFTC deploy failed: {err_msg}");
+                eprintln!(
+                    "[{reason}] {} {err_msg}",
+                    err_style.bold_red("ERROR: FlashFTC deploy failed:")
+                );
                 if let Some(details) = &resp.error_details {
                     if !details.trim().is_empty() {
                         eprintln!("{details}");
@@ -286,7 +304,10 @@ fn trigger_deploy(daemon: &DaemonClient, req: &DaemonDeployRequest, reason: &str
             }
         }
         Err(e) => {
-            eprintln!("[{reason}] ❌ flashd IPC error: {e}");
+            eprintln!(
+                "[{reason}] {} {e}",
+                err_style.bold_red("ERROR: flashd IPC error:")
+            );
         }
     }
 }

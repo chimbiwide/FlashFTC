@@ -3,16 +3,20 @@
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::adb::{AdbClient, AdbError, ConnectionConfig, ConnectionMode, FlashHttpClient};
 use crate::daemon::{
-    discover_ftc_project, ensure_project_spec, format_dashboard_telemetry, format_deploy_summary,
-    DaemonClient, DaemonDeployRequest,
+    discover_ftc_project, ensure_project_spec, format_dashboard_telemetry,
+    format_deploy_summary_styled, format_warnings_block, DaemonClient, DaemonDeployRequest,
 };
+use crate::doctor;
 use crate::protocol::{
-    sha256_hex, DeployStatus, FlashManifest, DEFAULT_HOT_RELOAD_PACKAGE, PROTOCOL_VERSION,
+    sha256_hex, DeployStatus, FlashManifest, RuntimeStatus, DEFAULT_HOT_RELOAD_PACKAGE,
+    PROTOCOL_VERSION,
 };
+use crate::term::Style;
 use crate::watch::{run_watch_loop, WatchOptions};
 
 pub const CLI_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -107,6 +111,7 @@ pub struct DeployOptions {
     pub force_stop: bool,
     pub force_reload: bool,
     pub compress: Option<CompressArg>,
+    pub toast: Option<bool>,
     pub common: CommonOptions,
 }
 
@@ -132,6 +137,7 @@ impl DeployOptions {
                 .as_ref()
                 .map(|c| c.as_ipc_str().to_owned())
                 .unwrap_or_default(),
+            toast: self.toast,
         }
     }
 }
@@ -154,6 +160,15 @@ pub enum CommandAction {
         debounce_ms: u64,
         no_initial: bool,
     },
+    Doctor {
+        project: Option<PathBuf>,
+        common: CommonOptions,
+    },
+    InitIde {
+        project: Option<PathBuf>,
+        overwrite: bool,
+        verbose: bool,
+    },
     Devices(CommonOptions),
     Status {
         common: CommonOptions,
@@ -170,7 +185,10 @@ pub enum CommandAction {
         bootstrap: bool,
         disconnect: bool,
     },
-    Clear(CommonOptions),
+    Clear {
+        common: CommonOptions,
+        no_toast: bool,
+    },
     Daemon {
         subcommand: DaemonSubcommand,
         verbose: bool,
@@ -203,12 +221,14 @@ pub fn parse_args(args: &[String]) -> Result<CommandAction, String> {
     match first.to_ascii_lowercase().as_str() {
         "deploy" => parse_deploy_args(rest),
         "watch" => parse_watch_args(rest),
+        "doctor" => parse_doctor_args(rest),
+        "init-ide" => parse_init_ide_args(rest),
         "devices" => Ok(CommandAction::Devices(parse_common_only(rest)?)),
         "status" => parse_status_args(rest),
         "ping" => Ok(CommandAction::Ping(parse_common_only(rest)?)),
         "bench" => parse_bench_args(rest),
         "wifi" => parse_wifi_args(rest),
-        "clear" => Ok(CommandAction::Clear(parse_common_only(rest)?)),
+        "clear" => parse_clear_args(rest),
         "daemon" => parse_daemon_args(rest),
         other => {
             if other.ends_with(".dex") {
@@ -411,6 +431,8 @@ fn parse_deploy_options(
                 }
             }
             "--no-compress" => opts.compress = Some(CompressArg::False),
+            "--no-toast" => opts.toast = Some(false),
+            "--toast" => opts.toast = Some(true),
             "--interval-ms" if allow_watch_flags => {
                 let v = next_value(flag, inline, args, &mut i)?;
                 interval_ms = v
@@ -430,6 +452,93 @@ fn parse_deploy_options(
     }
 
     Ok((opts, interval_ms, debounce_ms, no_initial))
+}
+
+fn parse_doctor_args(args: &[String]) -> Result<CommandAction, String> {
+    let mut common = CommonOptions::default();
+    let mut project: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let raw = &args[i];
+        if !raw.starts_with('-') {
+            if project.is_none() {
+                project = Some(PathBuf::from(raw));
+                i += 1;
+                continue;
+            }
+            return Err(format!("Unexpected positional argument '{raw}' for 'doctor'."));
+        }
+        let (flag, inline) = split_flag(raw);
+        if try_parse_common_flag(flag, inline, args, &mut i, &mut common)? {
+            i += 1;
+            continue;
+        }
+        match flag {
+            "--project" | "-p" => {
+                let v = next_value(flag, inline, args, &mut i)?;
+                project = Some(PathBuf::from(v));
+            }
+            other => return Err(format!("Unknown option '{other}' for 'doctor'.")),
+        }
+        i += 1;
+    }
+    Ok(CommandAction::Doctor { project, common })
+}
+
+fn parse_init_ide_args(args: &[String]) -> Result<CommandAction, String> {
+    let mut project: Option<PathBuf> = None;
+    let mut overwrite = false;
+    let mut verbose = false;
+    let mut i = 0;
+    while i < args.len() {
+        let raw = &args[i];
+        if !raw.starts_with('-') {
+            if project.is_none() {
+                project = Some(PathBuf::from(raw));
+                i += 1;
+                continue;
+            }
+            return Err(format!(
+                "Unexpected positional argument '{raw}' for 'init-ide'."
+            ));
+        }
+        let (flag, inline) = split_flag(raw);
+        match flag {
+            "--project" | "-p" => {
+                let v = next_value(flag, inline, args, &mut i)?;
+                project = Some(PathBuf::from(v));
+            }
+            "--overwrite" => overwrite = true,
+            "--verbose" | "-v" => verbose = true,
+            other => return Err(format!("Unknown option '{other}' for 'init-ide'.")),
+        }
+        i += 1;
+    }
+    Ok(CommandAction::InitIde {
+        project,
+        overwrite,
+        verbose,
+    })
+}
+
+fn parse_clear_args(args: &[String]) -> Result<CommandAction, String> {
+    let mut common = CommonOptions::default();
+    let mut no_toast = false;
+    let mut i = 0;
+    while i < args.len() {
+        let (flag, inline) = split_flag(&args[i]);
+        if try_parse_common_flag(flag, inline, args, &mut i, &mut common)? {
+            i += 1;
+            continue;
+        }
+        match flag {
+            "--no-toast" => no_toast = true,
+            "--toast" => no_toast = false,
+            other => return Err(format!("Unknown option '{other}' for 'clear'.")),
+        }
+        i += 1;
+    }
+    Ok(CommandAction::Clear { common, no_toast })
 }
 
 fn parse_status_args(args: &[String]) -> Result<CommandAction, String> {
@@ -590,6 +699,12 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
             debounce_ms,
             no_initial,
         } => cmd_watch(&deploy, interval_ms, debounce_ms, no_initial),
+        CommandAction::Doctor { project, common } => cmd_doctor(project.as_deref(), &common),
+        CommandAction::InitIde {
+            project,
+            overwrite,
+            verbose,
+        } => cmd_init_ide(project.as_deref(), overwrite, verbose),
         CommandAction::Devices(common) => cmd_devices(&common),
         CommandAction::Status {
             common,
@@ -606,12 +721,67 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
             bootstrap,
             disconnect,
         } => cmd_wifi(&common, bootstrap, disconnect),
-        CommandAction::Clear(common) => cmd_clear(&common),
+        CommandAction::Clear { common, no_toast } => cmd_clear(&common, no_toast),
         CommandAction::Daemon {
             subcommand,
             verbose,
         } => cmd_daemon(subcommand, verbose),
     }
+}
+
+fn cmd_doctor(project: Option<&Path>, common: &CommonOptions) -> Result<(), CliError> {
+    let cfg = common.to_connection_config();
+    let report = doctor::run_doctor(&cfg, project, common.verbose);
+    print!("{}", report.render(Style::detect_stdout()));
+    Ok(())
+}
+
+fn cmd_init_ide(project: Option<&Path>, overwrite: bool, verbose: bool) -> Result<(), CliError> {
+    let proj = discover_ftc_project(project).map_err(|e| CliError {
+        message: e.message,
+        details: e.details,
+    })?;
+    let gradlew = if cfg!(windows) {
+        proj.root_dir.join("gradlew.bat")
+    } else {
+        proj.root_dir.join("gradlew")
+    };
+    if !gradlew.is_file() {
+        return Err(CliError::new(format!(
+            "Gradle wrapper '{}' was not found in '{}'.",
+            gradlew.display(),
+            proj.root_dir.display()
+        )));
+    }
+    let task = format!("{}:flashInitIde", proj.module_path);
+    let style = Style::detect_stdout();
+    println!(
+        "{} Generating Android Studio Run Configurations ({task})...",
+        style.bold("FlashFTC")
+    );
+
+    let mut cmd = Command::new(&gradlew);
+    cmd.current_dir(&proj.root_dir)
+        .arg(&task)
+        .arg("--configuration-cache")
+        .stdin(Stdio::null())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit());
+    if overwrite {
+        cmd.arg("-Pflash.overwriteIde=true");
+    }
+    if verbose {
+        cmd.arg("--info");
+    }
+    let status = cmd.status().map_err(|e| {
+        CliError::new(format!("Failed executing '{}': {e}", gradlew.display()))
+    })?;
+    if !status.success() {
+        return Err(CliError::new(format!(
+            "Gradle task '{task}' failed ({status})."
+        )));
+    }
+    Ok(())
 }
 
 fn cmd_devices(common: &CommonOptions) -> Result<(), CliError> {
@@ -645,9 +815,11 @@ fn cmd_ping(common: &CommonOptions) -> Result<(), CliError> {
         Ok(_) => {
             let ping_ms = t_ping.elapsed().as_secs_f64() * 1000.0;
             let total_ms = t_total.elapsed().as_secs_f64() * 1000.0;
+            let style = Style::detect_stdout();
             println!(
-                "⚡ FlashFTC ONLINE [{}] — ping {ping_ms:.2}ms (total {total_ms:.2}ms)",
-                target.display_name()
+                "FlashFTC {} [{}] - ping {ping_ms:.2}ms (total {total_ms:.2}ms)",
+                style.bold_green("ONLINE"),
+                style.cyan(&target.display_name())
             );
             Ok(())
         }
@@ -696,23 +868,37 @@ fn cmd_status(common: &CommonOptions, full_inspect: bool) -> Result<(), CliError
     let status = match status_res {
         Ok(s) => s,
         Err(AdbError::ServerUnreachable { .. } | AdbError::DeviceTcpUnreachable { .. }) => {
-            println!("FlashFTC:     NOT REACHABLE on loopback:{}", cfg.server_port);
+            let style = Style::detect_stdout();
+            println!(
+                "FlashFTC:     {} on loopback:{}",
+                style.bold_red("NOT REACHABLE"),
+                cfg.server_port
+            );
             return Ok(());
         }
         Err(e) => return Err(e.into()),
     };
 
-    println!(
-        "FlashFTC:     ONLINE (v{}, uptime={}s)",
+    let style = Style::detect_stdout();
+    print!("{}", format_runtime_status(&status, style));
+    Ok(())
+}
+
+/// Formats the runtime portion of `flash status` output (plain ASCII or ANSI styled).
+pub fn format_runtime_status(status: &RuntimeStatus, style: Style) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "FlashFTC:     {} (v{}, uptime={}s)\n",
+        style.bold_green("ONLINE"),
         status.runtime_version,
         status.uptime_ms / 1000
-    );
+    ));
     let fp_short: String = status
         .base_apk_fingerprint
         .as_deref()
         .map(|s| s.chars().take(12).collect())
         .unwrap_or_else(|| "n/a".to_owned());
-    println!("Base APK:     fp={fp_short}");
+    out.push_str(&format!("Base APK:     fp={fp_short}\n"));
 
     let sha_short: String = status
         .sha256
@@ -724,32 +910,53 @@ fn cmd_status(common: &CommonOptions, full_inspect: bool) -> Result<(), CliError
     } else {
         String::new()
     };
-    println!(
-        "Hot-Loaded:   {} (gen={}, sha={sha_short}{delta_tag})",
+    out.push_str(&format!(
+        "Hot-Loaded:   {} (gen={}, sha={sha_short}{delta_tag})\n",
         status.hot_loaded,
         status.generation_id.as_deref().unwrap_or("base-apk"),
-    );
-    println!(
-        "OpMode:       active={} (running={}, pending={})",
+    ));
+    out.push_str(&format!(
+        "OpMode:       active={} (running={}, pending={})\n",
         status.active_op_mode.as_deref().unwrap_or("none"),
         status.op_mode_running,
         status.pending_generation_id.as_deref().unwrap_or("none"),
-    );
+    ));
     if !status.detected_dashboards.is_empty() {
-        println!("Dashboards:   {}", status.detected_dashboards.join(", "));
+        out.push_str(&format!(
+            "Dashboards:   {}\n",
+            status.detected_dashboards.join(", ")
+        ));
+    }
+    if let Some(warning) = status
+        .active_warning
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        out.push_str(&format!(
+            "Warning:      {} {}\n",
+            style.bold_yellow(warning),
+            style.dim("(run 'flash' or 'flash clear' to clear)")
+        ));
     }
     if !status.loaded_op_modes.is_empty() {
-        println!("Loaded OpModes ({}):", status.loaded_op_modes.len());
+        out.push_str(&format!(
+            "Loaded OpModes ({}):\n",
+            status.loaded_op_modes.len()
+        ));
         for op in &status.loaded_op_modes {
             let trans = op
                 .auto_transition
                 .as_deref()
                 .map(|t| format!(" -> {t}"))
                 .unwrap_or_default();
-            println!("  [{}] {} ({}){trans}", op.flavor, op.name, op.group);
+            out.push_str(&format!(
+                "  [{}] {} ({}){trans}\n",
+                op.flavor, op.name, op.group
+            ));
         }
     }
-    Ok(())
+    out
 }
 
 fn cmd_wifi(common: &CommonOptions, bootstrap: bool, disconnect: bool) -> Result<(), CliError> {
@@ -778,27 +985,28 @@ fn cmd_wifi(common: &CommonOptions, bootstrap: bool, disconnect: bool) -> Result
     Ok(())
 }
 
-fn cmd_clear(common: &CommonOptions) -> Result<(), CliError> {
+fn cmd_clear(common: &CommonOptions, no_toast: bool) -> Result<(), CliError> {
     let cfg = common.to_connection_config();
     let adb = AdbClient::from_config(&cfg);
     let target = adb.resolve_target(&cfg)?;
     let http = FlashHttpClient::new(adb, cfg.server_port);
+    let style = Style::detect_stdout();
 
     let _ = http.clear_staged(&target.serial);
-    match http.clear(&target.serial) {
+    match http.clear_with_options(&target.serial, !no_toast) {
         Ok(res) => {
             println!(
-                "⚡ FlashFTC Clear [{}] -> {}: {}",
-                target.display_name(),
-                res.status.as_str(),
+                "FlashFTC Clear [{}] -> {}: {}",
+                style.cyan(&target.display_name()),
+                style.bold_green(res.status.as_str()),
                 res.message
             );
             Ok(())
         }
         Err(AdbError::ServerUnreachable { .. } | AdbError::DeviceTcpUnreachable { .. }) => {
             println!(
-                "⚡ FlashFTC Clear [{}] -> Cleared staged payload (runtime server not running).",
-                target.display_name()
+                "FlashFTC Clear [{}] -> Cleared staged payload (runtime server not running).",
+                style.cyan(&target.display_name())
             );
             Ok(())
         }
@@ -883,7 +1091,7 @@ fn cmd_bench(common: &CommonOptions, iterations: usize, warmup: usize) -> Result
     let target = adb.resolve_target(&cfg)?;
     let http = FlashHttpClient::new(adb.clone(), cfg.server_port);
 
-    println!("⚡ FlashFTC Native Transport Benchmark [{}]", target.display_name());
+    println!("FlashFTC Native Transport Benchmark [{}]", target.display_name());
     println!(
         "   Iterations: {iterations} (warmup: {warmup}, serverPort: {})",
         cfg.server_port
@@ -924,11 +1132,13 @@ fn cmd_bench(common: &CommonOptions, iterations: usize, warmup: usize) -> Result
 
 fn cmd_daemon(subcommand: DaemonSubcommand, _verbose: bool) -> Result<(), CliError> {
     let client = DaemonClient::default();
+    let style = Style::detect_stdout();
     match subcommand {
         DaemonSubcommand::Status => match client.status("") {
             Ok(st) => {
                 println!(
-                    "⚡ flashd RUNNING (pid={}, v{}, uptime={}s, idle={}s/{}s)",
+                    "flashd {} (pid={}, v{}, uptime={}s, idle={}s/{}s)",
+                    style.bold_green("RUNNING"),
                     st.pid,
                     st.version,
                     st.uptime_ms / 1000,
@@ -949,7 +1159,8 @@ fn cmd_daemon(subcommand: DaemonSubcommand, _verbose: bool) -> Result<(), CliErr
             }
             Err(_) => {
                 println!(
-                    "flashd STOPPED (socket: {})",
+                    "flashd {} (socket: {})",
+                    style.yellow("STOPPED"),
                     client.socket_path.display()
                 );
                 Ok(())
@@ -962,7 +1173,8 @@ fn cmd_daemon(subcommand: DaemonSubcommand, _verbose: bool) -> Result<(), CliErr
                 details: e.details,
             })?;
             println!(
-                "⚡ flashd RUNNING (pid={}, v{}, ready in {}ms, socket={})",
+                "flashd {} (pid={}, v{}, ready in {}ms, socket={})",
+                style.bold_green("RUNNING"),
                 pong.pid,
                 pong.version,
                 t0.elapsed().as_millis(),
@@ -972,7 +1184,7 @@ fn cmd_daemon(subcommand: DaemonSubcommand, _verbose: bool) -> Result<(), CliErr
         }
         DaemonSubcommand::Stop => match client.stop() {
             Ok(msg) => {
-                println!("⚡ {msg}");
+                println!("{msg}");
                 Ok(())
             }
             Err(_) => {
@@ -1015,10 +1227,14 @@ fn cmd_deploy(opts: &DeployOptions) -> Result<(), CliError> {
     let wall_ms = t0.elapsed().as_millis() as u64;
 
     if resp.ok {
-        println!("{}", format_deploy_summary(&resp, wall_ms));
+        let style = Style::detect_stdout();
+        println!("{}", format_deploy_summary_styled(&resp, wall_ms, style));
+        if let Some(warn_block) = format_warnings_block(&resp.warnings, &project.module_path, style) {
+            println!("{warn_block}");
+        }
         if opts.common.verbose {
             if !resp.compiled_files.is_empty() {
-                println!("   compiled: {}", resp.compiled_files.join(", "));
+                println!("   {}", style.dim(&format!("compiled: {}", resp.compiled_files.join(", "))));
             }
             if let Some(dr) = &resp.deploy_result {
                 let dash_extra = format_dashboard_telemetry(
@@ -1028,14 +1244,17 @@ fn cmd_deploy(opts: &DeployOptions) -> Result<(), CliError> {
                 .map(|d| format!(" {d}"))
                 .unwrap_or_default();
                 println!(
-                    "   hub detail: write={}ms cl={}ms scan={}ms swap={}ms notify={}ms{dash_extra} (depth={}, wall={}ms)",
-                    dr.dex_write_ms,
-                    dr.class_loader_ms,
-                    dr.scan_ms,
-                    dr.swap_ms,
-                    dr.notify_ms,
-                    dr.delta_depth,
-                    wall_ms,
+                    "   {}",
+                    style.dim(&format!(
+                        "hub detail: write={}ms cl={}ms scan={}ms swap={}ms notify={}ms{dash_extra} (depth={}, wall={}ms)",
+                        dr.dex_write_ms,
+                        dr.class_loader_ms,
+                        dr.scan_ms,
+                        dr.swap_ms,
+                        dr.notify_ms,
+                        dr.delta_depth,
+                        wall_ms,
+                    ))
                 );
             }
         }
@@ -1124,23 +1343,31 @@ fn cmd_deploy_raw_dex(opts: &DeployOptions, dex_path: &Path) -> Result<(), CliEr
     let http = FlashHttpClient::new(adb, cfg.server_port);
 
     let t0 = Instant::now();
-    let res = http.deploy(
+    let res = http.deploy_with_options(
         &target.serial,
         &manifest,
         &dex_bytes,
         opts.force_stop,
         opts.force_reload,
+        opts.toast.unwrap_or(true),
     )?;
     let ms = t0.elapsed().as_millis();
     let kb = (dex_bytes.len() as f64) / 1024.0;
     let dash_part = format_dashboard_telemetry(res.dashboard_refresh_ms, &res.refreshed_dashboards)
         .map(|d| format!(" | {d}"))
         .unwrap_or_default();
+    let style = Style::detect_stdout();
+    let status_styled = match res.status {
+        DeployStatus::Applied => style.bold_green(res.status.as_str()),
+        DeployStatus::Unchanged => style.green(res.status.as_str()),
+        DeployStatus::Queued => style.bold_yellow(res.status.as_str()),
+        DeployStatus::Error | DeployStatus::DeltaBaseMismatch => style.bold_red(res.status.as_str()),
+        DeployStatus::Cleared => style.bold(res.status.as_str()),
+    };
     println!(
-        "⚡ FlashFTC [{}] {} in {ms}ms (hub {}ms{dash_part}) — {kb:.1} KB, {} OpModes",
-        target.display_name(),
-        res.status.as_str(),
-        res.reload_time_ms,
+        "FlashFTC {} {status_styled} in {ms}ms {} - {kb:.1} KB, {} OpModes",
+        style.cyan(&format!("[{}]", target.display_name())),
+        style.dim(&format!("(hub {}ms{dash_part})", res.reload_time_ms)),
         res.op_modes.len(),
     );
     if res.status == DeployStatus::Error {
@@ -1178,7 +1405,7 @@ fn cmd_watch(
 
 pub fn print_usage() {
     println!(
-        "FlashFTC Native CLI (v{CLI_VERSION}) — Sub-200ms FTC Hot-Reload over USB & Wi-Fi ADB
+        "FlashFTC Native CLI (v{CLI_VERSION}) - Sub-200ms FTC Hot-Reload over USB & Wi-Fi ADB
 
 Usage:
   flash [command] [options]
@@ -1186,13 +1413,15 @@ Usage:
 Commands:
   deploy [options]            Build (via warm flashd) & delta-deploy TeamCode (default command)
   watch [options]             Watch TeamCode/src and auto-deploy instantly on save
+  doctor [options]            Run pit & setup diagnostics (ADB, udev, hub, runtime, IDE, flashd)
+  init-ide [options]          Generate Android Studio .run/FlashFTC*.run.xml configurations
   devices                     List connected USB and Wi-Fi ADB devices (~2ms)
   status [--full]             Query live Control Hub FlashFTC runtime status (~5ms)
   ping                        Fast Control Hub FlashFTC health check (~4ms)
   bench [--iterations N]      Microsecond-precision ADB + ping + status benchmark
   wifi [--bootstrap|--disconnect]
                               Connect Wi-Fi ADB or enable TCP/IP 5555 via USB
-  clear                       Clear hot-loaded code & restore base-APK OpModes
+  clear [--no-toast]          Clear hot-loaded code & restore base-APK OpModes
   daemon status|start|stop    Inspect or control the warm flashd background daemon
 
 Deploy & Watch Options:
@@ -1200,10 +1429,15 @@ Deploy & Watch Options:
   --full                      Force full merged DEX (bypass delta overlay)
   --force-stop                Force-stop active OpMode instead of queuing reload
   --force                     Force reload even if payload is unchanged
+  --no-toast                  Suppress Driver Station toast notification for this deploy/clear
   --compress auto|true|false  Override payload gzip compression
   --interval-ms <N>           Watch poll interval in ms (default: 50)
   --debounce-ms <N>           Watch burst-save debounce window in ms (default: 30)
   --no-initial                Skip initial deploy when starting 'flash watch'
+
+IDE Setup Options (init-ide):
+  --project, -p <DIR>         FTC project root or TeamCode directory (auto-detected)
+  --overwrite                 Overwrite existing custom run configurations (-Pflash.overwriteIde=true)
 
 Connection Options:
   --mode AUTO|USB|WIFI|SERIAL Transport mode (default: AUTO / project-spec)
@@ -1355,5 +1589,105 @@ mod tests {
         assert_eq!(parse_args(&svec(&["--help"])).unwrap(), CommandAction::Help);
         assert_eq!(parse_args(&svec(&["deploy", "-h"])).unwrap(), CommandAction::Help);
         assert_eq!(parse_args(&svec(&["-V"])).unwrap(), CommandAction::Version);
+    }
+
+    #[test]
+    fn parses_doctor_init_ide_and_no_toast_flags() {
+        match parse_args(&svec(&[
+            "doctor",
+            "--project",
+            "/tmp/MyFtc",
+            "--mode",
+            "WIFI",
+            "--host",
+            "192.168.43.1",
+            "--port",
+            "5555",
+            "-v",
+        ]))
+        .unwrap()
+        {
+            CommandAction::Doctor { project, common } => {
+                assert_eq!(project, Some(PathBuf::from("/tmp/MyFtc")));
+                assert_eq!(common.mode, Some(ConnectionMode::Wifi));
+                assert_eq!(common.host.as_deref(), Some("192.168.43.1"));
+                assert_eq!(common.port, Some(5555));
+                assert!(common.verbose);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        match parse_args(&svec(&["init-ide", "-p", "/tmp/MyFtc", "--overwrite", "-v"])).unwrap() {
+            CommandAction::InitIde {
+                project,
+                overwrite,
+                verbose,
+            } => {
+                assert_eq!(project, Some(PathBuf::from("/tmp/MyFtc")));
+                assert!(overwrite);
+                assert!(verbose);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        match parse_args(&svec(&["deploy", "--no-toast"])).unwrap() {
+            CommandAction::Deploy(opts) => {
+                assert_eq!(opts.toast, Some(false));
+                assert_eq!(opts.to_daemon_request().toast, Some(false));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        match parse_args(&svec(&["clear", "--no-toast", "--mode", "USB"])).unwrap() {
+            CommandAction::Clear { common, no_toast } => {
+                assert!(no_toast);
+                assert_eq!(common.mode, Some(ConnectionMode::Usb));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn formats_runtime_status_with_and_without_active_warning() {
+        assert_eq!(CLI_VERSION, "0.5.0");
+
+        let mut status = RuntimeStatus {
+            protocol_version: 1,
+            runtime_version: "0.1.0".into(),
+            hot_loaded: false,
+            generation_id: None,
+            sha256: None,
+            pending_generation_id: None,
+            active_op_mode: Some("$Stop$Robot$".into()),
+            op_mode_running: false,
+            event_loop_bound: true,
+            uptime_ms: 90_000,
+            base_apk_update_time_ms: 0,
+            base_apk_fingerprint: Some("6d558233eb12abcd".into()),
+            loaded_op_modes: vec![],
+            last_error: None,
+            active_warning: Some(
+                "FlashFTC hot-load error: Unsupported Content-Encoding: br".into(),
+            ),
+            delta_depth: 0,
+            detected_dashboards: vec!["Panels".into(), "Pedro".into()],
+        };
+
+        let plain = format_runtime_status(&status, Style::plain());
+        assert!(!plain.contains('\x1b'));
+        assert!(plain.contains(
+            "Warning:      FlashFTC hot-load error: Unsupported Content-Encoding: br (run 'flash' or 'flash clear' to clear)\n"
+        ));
+
+        let colored = format_runtime_status(&status, Style::ansi());
+        assert!(colored.contains("\x1b[1;33mFlashFTC hot-load error: Unsupported Content-Encoding: br\x1b[0m"));
+
+        status.active_warning = None;
+        let clean = format_runtime_status(&status, Style::plain());
+        assert!(!clean.contains("Warning:"));
+
+        status.active_warning = Some("   ".into());
+        let blank = format_runtime_status(&status, Style::plain());
+        assert!(!blank.contains("Warning:"));
     }
 }

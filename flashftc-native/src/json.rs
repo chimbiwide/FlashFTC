@@ -575,7 +575,7 @@ mod tests {
             ("empty", JsonValue::Null),
             (
                 "escaped",
-                JsonValue::from("line1\nline2\t\"quoted\"\\slash\u{0001}⚡"),
+                JsonValue::from("line1\nline2\t\"quoted\"\\slash\u{0001}\u{03A9}"),
             ),
             (
                 "items",
@@ -589,9 +589,9 @@ mod tests {
 
     #[test]
     fn parses_unicode_escapes_and_surrogate_pairs() {
-        let parsed = parse_json(r#"{"bolt":"\u26a1","rocket":"\uD83D\uDE80"}"#).unwrap();
-        assert_eq!(parsed.get_str("bolt"), Some("⚡"));
-        assert_eq!(parsed.get_str("rocket"), Some("🚀"));
+        let parsed = parse_json(r#"{"omega":"\u03a9","clef":"\uD834\uDD1E"}"#).unwrap();
+        assert_eq!(parsed.get_str("omega"), Some("\u{03A9}"));
+        assert_eq!(parsed.get_str("clef"), Some("\u{1D11E}"));
     }
 
     #[test]
@@ -607,7 +607,7 @@ mod tests {
             "\"unterminated",
             "\"bad\\xescape\"",
             "\"\\u123\"",
-            "\"\\u\u{26A1}x\"",
+            "\"\\u\u{03A9}x\"",
             "\"\\uD83D\"",
             "\"\\uDC00\"",
             "\"raw\nnewline\"",
