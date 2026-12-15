@@ -147,6 +147,83 @@ class FlashProtocolTest {
     }
 
     @Test
+    fun `ecosystem dashboard fields round-trip cleanly and stay 100 percent backward-compatible`() {
+        val manifest = FlashManifest(
+            generationId = "gen-eco-1",
+            sha256 = FlashConstants.sha256Hex("eco dex".toByteArray()),
+            dexSizeBytes = 12_345L,
+            classCount = 154,
+            buildTimestampMs = 1_765_000_010_000L,
+            hotReloadPackages = listOf("org.firstinspires.ftc.teamcode"),
+            opModeClasses = listOf("org.firstinspires.ftc.teamcode.teleOp.QualTeleRed"),
+            preIndexed = true,
+            panelsConfigClasses = listOf(
+                "org.firstinspires.ftc.teamcode.RobotConstants",
+                "org.firstinspires.ftc.teamcode.ShooterConfig",
+            ),
+            pedroTunerClasses = listOf(
+                "org.firstinspires.ftc.teamcode.pedro.Tuning",
+            ),
+            ftcDashboardConfigClasses = listOf(
+                "org.firstinspires.ftc.teamcode.DriveConstants",
+                "org.firstinspires.ftc.teamcode.teleOp.QualTeleRed",
+            ),
+        )
+        val parsedManifest = FlashManifest.fromJson(manifest.toJson())
+        assertEquals(manifest, parsedManifest)
+        assertEquals(
+            listOf("org.firstinspires.ftc.teamcode.RobotConstants", "org.firstinspires.ftc.teamcode.ShooterConfig"),
+            parsedManifest.panelsConfigClasses,
+        )
+        assertEquals(listOf("org.firstinspires.ftc.teamcode.pedro.Tuning"), parsedManifest.pedroTunerClasses)
+        assertEquals(
+            listOf("org.firstinspires.ftc.teamcode.DriveConstants", "org.firstinspires.ftc.teamcode.teleOp.QualTeleRed"),
+            parsedManifest.ftcDashboardConfigClasses,
+        )
+
+        // Legacy manifest JSON without ecosystem dashboard fields parses with emptyList defaults
+        val legacyManifest = FlashManifest.fromJson(
+            """{"protocolVersion":1,"generationId":"legacy","sha256":"abcd","dexSizeBytes":128,"classCount":4,"buildTimestampMs":1,"hotReloadPackages":["org.firstinspires.ftc.teamcode"]}"""
+        )
+        assertTrue(legacyManifest.panelsConfigClasses.isEmpty())
+        assertTrue(legacyManifest.pedroTunerClasses.isEmpty())
+        assertTrue(legacyManifest.ftcDashboardConfigClasses.isEmpty())
+
+        val result = DeployResult(
+            status = DeployStatus.APPLIED,
+            message = "Applied with dashboards",
+            generationId = "gen-eco-1",
+            sha256 = manifest.sha256,
+            reloadTimeMs = 42L,
+            dashboardRefreshMs = 4L,
+            refreshedDashboards = listOf("Panels(2)", "Pedro(1)", "FtcDashboard(2)"),
+        )
+        val parsedResult = DeployResult.fromJson(result.toJson())
+        assertEquals(result, parsedResult)
+        assertEquals(4L, parsedResult.dashboardRefreshMs)
+        assertEquals(listOf("Panels(2)", "Pedro(1)", "FtcDashboard(2)"), parsedResult.refreshedDashboards)
+
+        // Legacy DeployResult JSON without dashboard fields parses cleanly with 0L / emptyList defaults
+        val legacyResult = DeployResult.fromJson("""{"status":"APPLIED","message":"ok","reloadTimeMs":30,"opModes":[]}""")
+        assertEquals(0L, legacyResult.dashboardRefreshMs)
+        assertTrue(legacyResult.refreshedDashboards.isEmpty())
+
+        val status = RuntimeStatus(
+            hotLoaded = true,
+            generationId = "gen-eco-1",
+            sha256 = manifest.sha256,
+            detectedDashboards = listOf("Panels", "Pedro", "FtcDashboard"),
+        )
+        val parsedStatus = RuntimeStatus.fromJson(status.toJson())
+        assertEquals(status, parsedStatus)
+        assertEquals(listOf("Panels", "Pedro", "FtcDashboard"), parsedStatus.detectedDashboards)
+
+        // Legacy RuntimeStatus JSON without detectedDashboards parses cleanly with emptyList default
+        val legacyStatus = RuntimeStatus.fromJson("""{"hotLoaded":false}""")
+        assertTrue(legacyStatus.detectedDashboards.isEmpty())
+    }
+
+    @Test
     fun `dex class name reader parses single dex and multi-dex zip`() {
         val dex1 = buildMinimalDex(
             listOf(

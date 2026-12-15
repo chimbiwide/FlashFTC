@@ -8,6 +8,10 @@ import com.flashftc.protocol.FlashManifest
 import com.flashftc.protocol.MiniJson
 import com.flashftc.protocol.OpModeInfo
 import com.flashftc.protocol.RuntimeStatus
+import com.flashftc.runtime.dashboard.DashboardAdapter
+import com.flashftc.runtime.dashboard.DashboardAdapterRegistry
+import com.flashftc.runtime.dashboard.DashboardBatchRefreshResult
+import com.flashftc.runtime.dashboard.DashboardRefreshContext
 import com.qualcomm.ftccommon.FtcEventLoop
 import com.qualcomm.robotcore.util.RobotLog
 import org.firstinspires.ftc.robotcore.internal.opmode.RegisteredOpModes
@@ -47,6 +51,7 @@ class FlashRuntime private constructor(private val appContext: Context) : HotRel
     private val dexLoader = DexPayloadLoader(appContext)
     private val persistence = StatePersistence(appContext)
     private val swapper = OpModeHotSwapper(appContext)
+    private val dashboardRegistry = DashboardAdapterRegistry()
     private val lifecycleGuard = LifecycleGuard { pending ->
         applyPendingSwapNow(pending)
     }
@@ -69,6 +74,9 @@ class FlashRuntime private constructor(private val appContext: Context) : HotRel
     private var activeBeforeHooks: List<HookMethod> = emptyList()
 
     @Volatile
+    private var lastHotReloadPackages: List<String> = listOf(FlashConstants.DEFAULT_HOT_RELOAD_PACKAGE)
+
+    @Volatile
     private var lastError: String? = null
 
     val isHotLoaded: Boolean get() = activeGeneration != null
@@ -82,6 +90,24 @@ class FlashRuntime private constructor(private val appContext: Context) : HotRel
     fun removeReloadListener(listener: FlashReloadListener) {
         listeners.remove(listener)
     }
+
+    /**
+     * Registers a custom [DashboardAdapter] (or overrides an existing one by name) to be refreshed
+     * automatically after every hot-reload and rolled back on `flashClear`.
+     */
+    fun registerDashboardAdapter(adapter: DashboardAdapter) {
+        dashboardRegistry.registerAdapter(adapter)
+    }
+
+    /**
+     * Unregisters a [DashboardAdapter] by its [DashboardAdapter.name].
+     */
+    fun unregisterDashboardAdapter(name: String): Boolean {
+        return dashboardRegistry.unregisterAdapter(name)
+    }
+
+    private fun parentClassLoader(): ClassLoader =
+        appContext.classLoader ?: FlashRuntime::class.java.classLoader!!
 
     internal fun onStartupReconcile() {
         synchronized(persistenceLock) {
@@ -175,6 +201,7 @@ class FlashRuntime private constructor(private val appContext: Context) : HotRel
 
     override fun getStatus(): RuntimeStatus {
         val current = activeGeneration
+        val detectedDashboards = dashboardRegistry.getDetectedDashboards(parentClassLoader())
         return RuntimeStatus(
             hotLoaded = current != null,
             generationId = current?.manifest?.generationId,
@@ -189,6 +216,7 @@ class FlashRuntime private constructor(private val appContext: Context) : HotRel
             loadedOpModes = swapper.getLastRegisteredOpModes(),
             lastError = lastError,
             deltaDepth = current?.deltaDepth ?: 0,
+            detectedDashboards = detectedDashboards,
         )
     }
 
@@ -509,7 +537,7 @@ class FlashRuntime private constructor(private val appContext: Context) : HotRel
         t0: Long,
     ): DeployResult {
         return try {
-            val parentCl = appContext.classLoader ?: FlashRuntime::class.java.classLoader!!
+            val parentCl = parentClassLoader()
             val loaded = dexLoader.loadDeltaOverlay(
                 manifest = manifest,
                 deltaDexBytes = deltaDexBytes,
@@ -550,7 +578,7 @@ class FlashRuntime private constructor(private val appContext: Context) : HotRel
         t0: Long,
     ): DeployResult {
         return try {
-            val parentCl = appContext.classLoader ?: FlashRuntime::class.java.classLoader!!
+            val parentCl = parentClassLoader()
             val loaded = dexLoader.loadStack(
                 manifest = manifest,
                 dexLayers = dexLayers,
@@ -616,7 +644,30 @@ class FlashRuntime private constructor(private val appContext: Context) : HotRel
 
         activeGeneration = loaded
         activeBeforeHooks = scanResult.beforeReloadHooks
+        lastHotReloadPackages = manifest.hotReloadPackages.ifEmpty {
+            listOf(FlashConstants.DEFAULT_HOT_RELOAD_PACKAGE)
+        }
         lastError = null
+
+        // 4b. Refresh available ecosystem dashboards (Panels, Pedro Pathing, FTC Dashboard, custom adapters)
+        val parentCl = parentClassLoader()
+        val dashboardOutcome = if (dashboardRegistry.hasAnyAvailable(parentCl)) {
+            dashboardRegistry.onHotReload(
+                parentClassLoader = parentCl,
+                ctx = DashboardRefreshContext(
+                    appContext = appContext,
+                    classLoader = loaded.classLoader,
+                    manifest = manifest,
+                    hotReloadPackages = manifest.hotReloadPackages,
+                    loadedClassesByName = scanResult.loadedClassesByName,
+                    panelsClasses = scanResult.panelsClasses,
+                    pedroTunerClasses = scanResult.pedroTunerClasses,
+                    ftcDashboardClasses = scanResult.ftcDashboardClasses,
+                ),
+            )
+        } else {
+            DashboardBatchRefreshResult.EMPTY
+        }
 
         // 5. Invoke after-reload hooks & listeners
         val tAfterHooks0 = System.nanoTime()
@@ -645,13 +696,15 @@ class FlashRuntime private constructor(private val appContext: Context) : HotRel
 
         RobotLog.ii(
             TAG,
-            "Applied %s in %dms (write=%dms, cl=%dms, scan=%dms, swap=%dms, notify=%dms, deltaDepth=%d, preIndexed=%s, classes=%d/%d)",
+            "Applied %s in %dms (write=%dms, cl=%dms, scan=%dms, swap=%dms, dash=%dms %s, notify=%dms, deltaDepth=%d, preIndexed=%s, classes=%d/%d)",
             manifest.generationId,
             elapsedMs,
             loaded.dexWriteMs,
             loaded.classLoaderMs,
             scanMs,
             swapMs,
+            dashboardOutcome.totalElapsedMs,
+            dashboardOutcome.refreshedDashboards,
             notifyMs,
             loaded.deltaDepth,
             manifest.preIndexed,
@@ -679,6 +732,8 @@ class FlashRuntime private constructor(private val appContext: Context) : HotRel
             swapMs = swapMs,
             notifyMs = notifyMs,
             deltaDepth = loaded.deltaDepth,
+            dashboardRefreshMs = dashboardOutcome.totalElapsedMs,
+            refreshedDashboards = dashboardOutcome.refreshedDashboards,
         )
     }
 
@@ -689,6 +744,9 @@ class FlashRuntime private constructor(private val appContext: Context) : HotRel
         val t0 = System.nanoTime()
         return synchronized(swapLock) {
             try {
+                val packagesToClear = activeGeneration?.manifest?.hotReloadPackages
+                    ?.ifEmpty { lastHotReloadPackages }
+                    ?: lastHotReloadPackages
                 clearEpoch.incrementAndGet()
                 lifecycleGuard.clearPending()
                 invokeBeforeReloadHooks()
@@ -703,6 +761,15 @@ class FlashRuntime private constructor(private val appContext: Context) : HotRel
                 activeBeforeHooks = emptyList()
                 lastError = null
 
+                val parentCl = parentClassLoader()
+                val dashClearMs = if (dashboardRegistry.hasAnyAvailable(parentCl)) {
+                    val tDash0 = System.nanoTime()
+                    dashboardRegistry.onClear(appContext, parentCl, packagesToClear)
+                    (System.nanoTime() - tDash0) / 1_000_000L
+                } else {
+                    0L
+                }
+
                 for (listener in listeners) {
                     runCatching { listener.onHotReloadCleared() }
                 }
@@ -714,6 +781,7 @@ class FlashRuntime private constructor(private val appContext: Context) : HotRel
                     opModes = restored,
                     activeOpMode = lifecycleGuard.activeOpModeName(),
                     deltaDepth = 0,
+                    dashboardRefreshMs = dashClearMs,
                 )
             } catch (t: Throwable) {
                 lastError = "${t.javaClass.simpleName}: ${t.message}"

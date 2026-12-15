@@ -48,6 +48,9 @@ data class FlashManifest(
     val deltaBaseSha256: String? = null,
     val deltaDepth: Int = 0,
     val deltaClassCount: Int = 0,
+    val panelsConfigClasses: List<String> = emptyList(),
+    val pedroTunerClasses: List<String> = emptyList(),
+    val ftcDashboardConfigClasses: List<String> = emptyList(),
 ) {
     val isDelta: Boolean
         get() = !deltaBaseGenerationId.isNullOrBlank()
@@ -74,6 +77,9 @@ data class FlashManifest(
             "deltaBaseSha256" to deltaBaseSha256,
             "deltaDepth" to deltaDepth,
             "deltaClassCount" to deltaClassCount,
+            "panelsConfigClasses" to panelsConfigClasses,
+            "pedroTunerClasses" to pedroTunerClasses,
+            "ftcDashboardConfigClasses" to ftcDashboardConfigClasses,
         )
     )
 
@@ -101,6 +107,9 @@ data class FlashManifest(
                 deltaBaseSha256 = map.nonBlankStringOrNull("deltaBaseSha256"),
                 deltaDepth = map.intOrDefault("deltaDepth", 0),
                 deltaClassCount = map.intOrDefault("deltaClassCount", 0),
+                panelsConfigClasses = map.stringList("panelsConfigClasses"),
+                pedroTunerClasses = map.stringList("pedroTunerClasses"),
+                ftcDashboardConfigClasses = map.stringList("ftcDashboardConfigClasses"),
             )
         }
     }
@@ -156,6 +165,8 @@ data class DeployResult(
     val swapMs: Long = 0L,
     val notifyMs: Long = 0L,
     val deltaDepth: Int = 0,
+    val dashboardRefreshMs: Long = 0L,
+    val refreshedDashboards: List<String> = emptyList(),
 ) {
     fun toJson(): String = MiniJson.encodeObject(
         linkedMapOf(
@@ -173,6 +184,8 @@ data class DeployResult(
             "swapMs" to swapMs,
             "notifyMs" to notifyMs,
             "deltaDepth" to deltaDepth,
+            "dashboardRefreshMs" to dashboardRefreshMs,
+            "refreshedDashboards" to refreshedDashboards,
         )
     )
 
@@ -200,6 +213,8 @@ data class DeployResult(
                 swapMs = map.longOrDefault("swapMs", 0L),
                 notifyMs = map.longOrDefault("notifyMs", 0L),
                 deltaDepth = map.intOrDefault("deltaDepth", 0),
+                dashboardRefreshMs = map.longOrDefault("dashboardRefreshMs", 0L),
+                refreshedDashboards = map.stringList("refreshedDashboards"),
             )
         }
     }
@@ -221,6 +236,7 @@ data class RuntimeStatus(
     val loadedOpModes: List<OpModeInfo> = emptyList(),
     val lastError: String? = null,
     val deltaDepth: Int = 0,
+    val detectedDashboards: List<String> = emptyList(),
 ) {
     fun toJson(): String = MiniJson.encodeObject(
         linkedMapOf(
@@ -239,6 +255,7 @@ data class RuntimeStatus(
             "loadedOpModes" to loadedOpModes.map { it.toMap() },
             "lastError" to lastError,
             "deltaDepth" to deltaDepth,
+            "detectedDashboards" to detectedDashboards,
         )
     )
 
@@ -265,6 +282,7 @@ data class RuntimeStatus(
                 loadedOpModes = rawOpModes,
                 lastError = map["lastError"] as? String,
                 deltaDepth = map.intOrDefault("deltaDepth", 0),
+                detectedDashboards = map.stringList("detectedDashboards"),
             )
         }
     }

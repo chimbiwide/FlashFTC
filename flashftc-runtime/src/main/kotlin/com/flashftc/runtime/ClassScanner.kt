@@ -47,6 +47,10 @@ internal data class ScanResult(
     val hardwareConfigClasses: List<Class<*>>,
     val warnings: List<String>,
     val inspectedClassCount: Int = 0,
+    val loadedClassesByName: Map<String, Class<*>> = emptyMap(),
+    val panelsClasses: List<Class<*>> = emptyList(),
+    val pedroTunerClasses: List<Class<*>> = emptyList(),
+    val ftcDashboardClasses: List<Class<*>> = emptyList(),
 )
 
 /**
@@ -63,6 +67,17 @@ internal object ClassScanner {
     private const val TAG = "FlashFTC:Scanner"
     internal const val PARALLEL_LOAD_THRESHOLD = 4
     internal const val LOADER_THREAD_COUNT = 4
+
+    internal const val PANELS_CONFIGURABLE_ANNOTATION =
+        "com.bylazar.configurables.annotations.Configurable"
+    internal const val PANELS_IGNORE_ANNOTATION =
+        "com.bylazar.configurables.annotations.IgnoreConfigurable"
+    internal const val PEDRO_TUNER_ANNOTATION =
+        "com.pedropathing.tuning.autotune.Tuner"
+    internal const val FTC_DASHBOARD_CONFIG_ANNOTATION =
+        "com.acmerobotics.dashboard.config.Config"
+    internal const val DISABLED_ANNOTATION =
+        "com.qualcomm.robotcore.eventloop.opmode.Disabled"
 
     private val loaderThreadCounter = AtomicInteger(1)
     private val loaderPool: ThreadPoolExecutor = ThreadPoolExecutor(
@@ -89,6 +104,16 @@ internal object ClassScanner {
         "com.qualcomm.robotcore.hardware.configuration.annotations.DeviceProperties",
         "com.qualcomm.robotcore.hardware.configuration.annotations.DevicesProperties",
     )
+
+    private val isFtcSdkAvailable: Boolean by lazy {
+        runCatching {
+            Class.forName(
+                "com.qualcomm.robotcore.eventloop.opmode.OpMode",
+                false,
+                ClassScanner::class.java.classLoader,
+            )
+        }.isSuccess
+    }
 
     private val hardwareAnnotationClasses: Array<Class<out Annotation>> by lazy {
         HARDWARE_ANNOTATION_NAMES.mapNotNull { name ->
@@ -158,22 +183,31 @@ internal object ClassScanner {
         val hasExtras = manifest.registrarClasses.isNotEmpty() ||
             manifest.beforeReloadClasses.isNotEmpty() ||
             manifest.afterReloadClasses.isNotEmpty() ||
-            manifest.hardwareClasses.isNotEmpty()
+            manifest.hardwareClasses.isNotEmpty() ||
+            manifest.panelsConfigClasses.isNotEmpty() ||
+            manifest.pedroTunerClasses.isNotEmpty() ||
+            manifest.ftcDashboardConfigClasses.isNotEmpty()
         if (!hasExtras) {
-            return manifest.opModeClasses.distinct()
+            return deduplicateOrdered(manifest.opModeClasses)
         }
         val all = LinkedHashSet<String>(
             manifest.opModeClasses.size +
                 manifest.registrarClasses.size +
                 manifest.beforeReloadClasses.size +
                 manifest.afterReloadClasses.size +
-                manifest.hardwareClasses.size
+                manifest.hardwareClasses.size +
+                manifest.panelsConfigClasses.size +
+                manifest.pedroTunerClasses.size +
+                manifest.ftcDashboardConfigClasses.size
         )
         all.addAll(manifest.opModeClasses)
         all.addAll(manifest.registrarClasses)
         all.addAll(manifest.beforeReloadClasses)
         all.addAll(manifest.afterReloadClasses)
         all.addAll(manifest.hardwareClasses)
+        all.addAll(manifest.panelsConfigClasses)
+        all.addAll(manifest.pedroTunerClasses)
+        all.addAll(manifest.ftcDashboardConfigClasses)
         return ArrayList(all)
     }
 
@@ -258,11 +292,12 @@ internal object ClassScanner {
         }
     }
 
-    private data class OpModeCandidateOutcome(
+    private data class PreIndexedCandidateOutcome(
+        val className: String,
+        val loadedClass: Class<*>? = null,
         val opMode: DiscoveredOpMode? = null,
         val warning: String? = null,
         val error: Throwable? = null,
-        val errorClassName: String? = null,
         val isLoadError: Boolean = false,
     )
 
@@ -275,73 +310,14 @@ internal object ClassScanner {
         val beforeHooks = ArrayList<HookMethod>(manifest.beforeReloadClasses.size)
         val afterHooks = ArrayList<HookMethod>(manifest.afterReloadClasses.size)
         val hardwareClasses = ArrayList<Class<*>>(manifest.hardwareClasses.size)
+        val panelsClasses = ArrayList<Class<*>>(manifest.panelsConfigClasses.size)
+        val pedroTunerClasses = ArrayList<Class<*>>(manifest.pedroTunerClasses.size)
+        val ftcDashboardClasses = ArrayList<Class<*>>(manifest.ftcDashboardConfigClasses.size)
         val warnings = ArrayList<String>()
 
-        val hasExtras = manifest.registrarClasses.isNotEmpty() ||
-            manifest.beforeReloadClasses.isNotEmpty() ||
-            manifest.afterReloadClasses.isNotEmpty() ||
-            manifest.hardwareClasses.isNotEmpty()
-
-        // Ultra-fast common path: only @TeleOp/@Autonomous OpMode classes (zero declaredMethods)
-        if (!hasExtras) {
-            val candidates = deduplicateOrdered(manifest.opModeClasses)
-            if (candidates.size >= PARALLEL_LOAD_THRESHOLD) {
-                val outcomes = arrayOfNulls<OpModeCandidateOutcome>(candidates.size)
-                runParallelIndexLoop(candidates.size) { idx ->
-                    val className = candidates[idx]
-                    val loaded = tryLoadClass(classLoader, className)
-                    val clazz = loaded.loadedClass
-                    if (clazz == null) {
-                        outcomes[idx] = OpModeCandidateOutcome(
-                            warning = loaded.loadWarning,
-                            error = loaded.loadError,
-                            errorClassName = className,
-                            isLoadError = true,
-                        )
-                    } else {
-                        val localOpModes = ArrayList<DiscoveredOpMode>(1)
-                        val localWarnings = ArrayList<String>(1)
-                        var inspectErr: Throwable? = null
-                        try {
-                            scanOpModeClass(clazz, localOpModes, localWarnings)
-                        } catch (t: Throwable) {
-                            localWarnings.add("Error inspecting $className: ${t.javaClass.simpleName}: ${t.message}")
-                            inspectErr = t
-                        }
-                        outcomes[idx] = OpModeCandidateOutcome(
-                            opMode = localOpModes.firstOrNull(),
-                            warning = localWarnings.firstOrNull(),
-                            error = inspectErr,
-                            errorClassName = className,
-                            isLoadError = false,
-                        )
-                    }
-                }
-                for (i in outcomes.indices) {
-                    val outcome = outcomes[i] ?: continue
-                    outcome.opMode?.let { opModes.add(it) }
-                    outcome.warning?.let { warnings.add(it) }
-                    val err = outcome.error
-                    if (err != null && outcome.errorClassName != null) {
-                        if (outcome.isLoadError) {
-                            RobotLog.ww(TAG, err, "Skipping unloadable class %s", outcome.errorClassName)
-                        } else {
-                            RobotLog.ww(TAG, err, "Error inspecting class %s", outcome.errorClassName)
-                        }
-                    }
-                }
-            } else {
-                for (i in candidates.indices) {
-                    val className = candidates[i]
-                    val clazz = loadClassOrWarn(classLoader, className, warnings) ?: continue
-                    try {
-                        scanOpModeClass(clazz, opModes, warnings)
-                    } catch (t: Throwable) {
-                        warnings.add("Error inspecting $className: ${t.javaClass.simpleName}: ${t.message}")
-                        RobotLog.ww(TAG, t, "Error inspecting class %s", className)
-                    }
-                }
-            }
+        val candidates = collectPreIndexedCandidates(manifest)
+        val loadedClassesByName = LinkedHashMap<String, Class<*>>(candidates.size * 2)
+        if (candidates.isEmpty()) {
             return ScanResult(
                 opModes = opModes,
                 registrarMethods = registrars,
@@ -349,31 +325,96 @@ internal object ClassScanner {
                 afterReloadHooks = afterHooks,
                 hardwareConfigClasses = hardwareClasses,
                 warnings = warnings,
-                inspectedClassCount = candidates.size,
+                inspectedClassCount = 0,
+                loadedClassesByName = loadedClassesByName,
+                panelsClasses = panelsClasses,
+                pedroTunerClasses = pedroTunerClasses,
+                ftcDashboardClasses = ftcDashboardClasses,
             )
         }
 
-        val opModeSet = manifest.opModeClasses.toHashSet()
-        val registrarSet = manifest.registrarClasses.toHashSet()
-        val beforeSet = manifest.beforeReloadClasses.toHashSet()
-        val afterSet = manifest.afterReloadClasses.toHashSet()
-        val hardwareSet = manifest.hardwareClasses.toHashSet()
-        val candidates = collectPreIndexedCandidates(manifest)
-        val loadedEntries = loadClassesForPreIndexed(candidates, classLoader)
+        val opModeSet = if (manifest.opModeClasses.isEmpty()) emptySet() else manifest.opModeClasses.toHashSet()
+        val registrarSet = if (manifest.registrarClasses.isEmpty()) emptySet() else manifest.registrarClasses.toHashSet()
+        val beforeSet = if (manifest.beforeReloadClasses.isEmpty()) emptySet() else manifest.beforeReloadClasses.toHashSet()
+        val afterSet = if (manifest.afterReloadClasses.isEmpty()) emptySet() else manifest.afterReloadClasses.toHashSet()
+        val hardwareSet = if (manifest.hardwareClasses.isEmpty()) emptySet() else manifest.hardwareClasses.toHashSet()
+        val panelsSet = if (manifest.panelsConfigClasses.isEmpty()) emptySet() else manifest.panelsConfigClasses.toHashSet()
+        val pedroSet = if (manifest.pedroTunerClasses.isEmpty()) emptySet() else manifest.pedroTunerClasses.toHashSet()
+        val ftcDashSet = if (manifest.ftcDashboardConfigClasses.isEmpty()) emptySet() else manifest.ftcDashboardConfigClasses.toHashSet()
+        val hasMethodOrHardwareOrDashboard = registrarSet.isNotEmpty() ||
+            beforeSet.isNotEmpty() ||
+            afterSet.isNotEmpty() ||
+            hardwareSet.isNotEmpty() ||
+            panelsSet.isNotEmpty() ||
+            pedroSet.isNotEmpty() ||
+            ftcDashSet.isNotEmpty()
 
-        for (i in loadedEntries.indices) {
-            val entry = loadedEntries[i]
-            val className = entry.className
-            val clazz = entry.loadedClass
+        // Parallel 4-core class loading + @TeleOp/@Autonomous inspection across ALL pre-indexed categories
+        val outcomes = arrayOfNulls<PreIndexedCandidateOutcome>(candidates.size)
+        val processCandidate: (Int) -> Unit = { idx ->
+            val className = candidates[idx]
+            val loaded = tryLoadClass(classLoader, className)
+            val clazz = loaded.loadedClass
             if (clazz == null) {
-                entry.loadWarning?.let { warnings.add(it) }
-                entry.loadError?.let { RobotLog.ww(TAG, it, "Skipping unloadable class %s", className) }
-                continue
-            }
-            try {
-                if (className in opModeSet) {
-                    scanOpModeClass(clazz, opModes, warnings)
+                outcomes[idx] = PreIndexedCandidateOutcome(
+                    className = className,
+                    warning = loaded.loadWarning,
+                    error = loaded.loadError,
+                    isLoadError = true,
+                )
+            } else if (className in opModeSet) {
+                val localOpModes = ArrayList<DiscoveredOpMode>(1)
+                val localWarnings = ArrayList<String>(1)
+                var inspectErr: Throwable? = null
+                try {
+                    scanOpModeClass(clazz, localOpModes, localWarnings)
+                } catch (t: Throwable) {
+                    localWarnings.add("Error inspecting $className: ${t.javaClass.simpleName}: ${t.message}")
+                    inspectErr = t
                 }
+                outcomes[idx] = PreIndexedCandidateOutcome(
+                    className = className,
+                    loadedClass = clazz,
+                    opMode = localOpModes.firstOrNull(),
+                    warning = localWarnings.firstOrNull(),
+                    error = inspectErr,
+                    isLoadError = false,
+                )
+            } else {
+                outcomes[idx] = PreIndexedCandidateOutcome(
+                    className = className,
+                    loadedClass = clazz,
+                )
+            }
+        }
+
+        if (candidates.size >= PARALLEL_LOAD_THRESHOLD) {
+            runParallelIndexLoop(candidates.size, processCandidate)
+        } else {
+            for (i in candidates.indices) {
+                processCandidate(i)
+            }
+        }
+
+        for (i in outcomes.indices) {
+            val outcome = outcomes[i] ?: continue
+            val className = outcome.className
+            val clazz = outcome.loadedClass
+            outcome.opMode?.let { opModes.add(it) }
+            outcome.warning?.let { warnings.add(it) }
+            val err = outcome.error
+            if (err != null) {
+                if (outcome.isLoadError) {
+                    RobotLog.ww(TAG, err, "Skipping unloadable class %s", className)
+                } else {
+                    RobotLog.ww(TAG, err, "Error inspecting class %s", className)
+                }
+            }
+            if (clazz == null) continue
+            loadedClassesByName[className] = clazz
+
+            if (!hasMethodOrHardwareOrDashboard) continue
+            try {
                 val needRegistrars = className in registrarSet
                 val needBefore = className in beforeSet
                 val needAfter = className in afterSet
@@ -391,6 +432,15 @@ internal object ClassScanner {
                 if (className in hardwareSet && hasHardwareTypeAnnotation(clazz)) {
                     hardwareClasses.add(clazz)
                 }
+                if (className in panelsSet) {
+                    panelsClasses.add(clazz)
+                }
+                if (className in pedroSet) {
+                    pedroTunerClasses.add(clazz)
+                }
+                if (className in ftcDashSet) {
+                    ftcDashboardClasses.add(clazz)
+                }
             } catch (t: Throwable) {
                 warnings.add("Error inspecting $className: ${t.javaClass.simpleName}: ${t.message}")
                 RobotLog.ww(TAG, t, "Error inspecting class %s", className)
@@ -405,6 +455,10 @@ internal object ClassScanner {
             hardwareConfigClasses = hardwareClasses,
             warnings = warnings,
             inspectedClassCount = candidates.size,
+            loadedClassesByName = loadedClassesByName,
+            panelsClasses = panelsClasses,
+            pedroTunerClasses = pedroTunerClasses,
+            ftcDashboardClasses = ftcDashboardClasses,
         )
     }
 
@@ -415,37 +469,81 @@ internal object ClassScanner {
         return ArrayList(seen)
     }
 
-    private fun scanAllClasses(
+    internal fun scanAllClasses(
         classNames: List<String>,
         classLoader: ClassLoader,
+        panelsConfigurableAnnotationName: String = PANELS_CONFIGURABLE_ANNOTATION,
+        panelsIgnoreAnnotationName: String = PANELS_IGNORE_ANNOTATION,
+        pedroTunerAnnotationName: String = PEDRO_TUNER_ANNOTATION,
+        ftcDashboardConfigAnnotationName: String = FTC_DASHBOARD_CONFIG_ANNOTATION,
+        disabledAnnotationName: String = DISABLED_ANNOTATION,
     ): ScanResult {
         val opModes = ArrayList<DiscoveredOpMode>()
         val registrars = ArrayList<Method>()
         val beforeHooks = ArrayList<HookMethod>()
         val afterHooks = ArrayList<HookMethod>()
         val hardwareClasses = ArrayList<Class<*>>()
+        val panelsClasses = ArrayList<Class<*>>()
+        val pedroTunerClasses = ArrayList<Class<*>>()
+        val ftcDashboardClasses = ArrayList<Class<*>>()
+        val loadedClassesByName = LinkedHashMap<String, Class<*>>()
         val warnings = ArrayList<String>()
         var inspected = 0
 
+        // Resolve optional ecosystem dashboard annotations once per fallback scan (0 cost if absent)
+        val panelsConfigurableAnn = resolveOptionalAnnotation(classLoader, panelsConfigurableAnnotationName)
+        val panelsIgnoreAnn = if (panelsConfigurableAnn != null) {
+            resolveOptionalAnnotation(classLoader, panelsIgnoreAnnotationName)
+        } else {
+            null
+        }
+        val pedroTunerAnn = resolveOptionalAnnotation(classLoader, pedroTunerAnnotationName)
+        val ftcDashboardConfigAnn = resolveOptionalAnnotation(classLoader, ftcDashboardConfigAnnotationName)
+        val disabledAnn = if (ftcDashboardConfigAnn != null) {
+            resolveOptionalAnnotation(classLoader, disabledAnnotationName)
+        } else {
+            null
+        }
+
+        val ftcSdkAvailable = isFtcSdkAvailable
         for (i in classNames.indices) {
             val className = classNames[i]
             if (shouldSkipInFallbackScan(className)) continue
             inspected++
 
             val clazz = loadClassOrWarn(classLoader, className, warnings) ?: continue
+            loadedClassesByName[className] = clazz
             try {
-                scanOpModeClass(clazz, opModes, warnings)
-                scanMethods(
+                if (ftcSdkAvailable) {
+                    scanOpModeClass(clazz, opModes, warnings)
+                }
+                val hasPedroTuner = scanMethods(
                     clazz = clazz,
-                    scanRegistrars = true,
+                    scanRegistrars = ftcSdkAvailable,
                     scanBeforeHooks = true,
                     scanAfterHooks = true,
                     registrarsOut = registrars,
                     beforeOut = beforeHooks,
                     afterOut = afterHooks,
+                    pedroTunerAnnotation = pedroTunerAnn,
                 )
-                if (hasHardwareTypeAnnotation(clazz)) {
+                if (hasPedroTuner) {
+                    pedroTunerClasses.add(clazz)
+                }
+                if (ftcSdkAvailable && hasHardwareTypeAnnotation(clazz)) {
                     hardwareClasses.add(clazz)
+                }
+                if (panelsConfigurableAnn != null &&
+                    clazz.isAnnotationPresent(panelsConfigurableAnn) &&
+                    (panelsIgnoreAnn == null || !clazz.isAnnotationPresent(panelsIgnoreAnn))
+                ) {
+                    panelsClasses.add(clazz)
+                }
+                if (ftcDashboardConfigAnn != null &&
+                    clazz.isAnnotationPresent(ftcDashboardConfigAnn) &&
+                    (disabledAnn == null || !clazz.isAnnotationPresent(disabledAnn))
+                ) {
+                    ftcDashboardClasses.add(clazz)
                 }
             } catch (t: Throwable) {
                 warnings.add("Error inspecting $className: ${t.javaClass.simpleName}: ${t.message}")
@@ -461,7 +559,24 @@ internal object ClassScanner {
             hardwareConfigClasses = hardwareClasses,
             warnings = warnings,
             inspectedClassCount = inspected,
+            loadedClassesByName = loadedClassesByName,
+            panelsClasses = panelsClasses,
+            pedroTunerClasses = pedroTunerClasses,
+            ftcDashboardClasses = ftcDashboardClasses,
         )
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun resolveOptionalAnnotation(
+        classLoader: ClassLoader,
+        annotationClassName: String,
+    ): Class<out Annotation>? {
+        return try {
+            val clazz = Class.forName(annotationClassName, false, classLoader)
+            if (clazz.isAnnotation) clazz as Class<out Annotation> else null
+        } catch (_: Throwable) {
+            null
+        }
     }
 
     private fun loadClassOrWarn(
@@ -559,8 +674,11 @@ internal object ClassScanner {
     }
 
     /**
-     * Single-pass method inspector covering `@OpModeRegistrar`, `@OnBeforeHotReload`, and
-     * `@OnAfterHotReload` so `clazz.declaredMethods` is allocated at most once per class.
+     * Single-pass method inspector covering `@OpModeRegistrar`, `@OnBeforeHotReload`,
+     * `@OnAfterHotReload`, and optional Pedro `@Tuner` so `clazz.declaredMethods` is allocated
+     * at most once per class.
+     *
+     * @return `true` if [pedroTunerAnnotation] was non-null and present on any declared method.
      */
     private fun scanMethods(
         clazz: Class<*>,
@@ -570,15 +688,21 @@ internal object ClassScanner {
         registrarsOut: MutableList<Method>,
         beforeOut: MutableList<HookMethod>,
         afterOut: MutableList<HookMethod>,
-    ) {
+        pedroTunerAnnotation: Class<out Annotation>? = null,
+    ): Boolean {
         val methods = clazz.declaredMethods
-        if (methods.isEmpty()) return
+        if (methods.isEmpty()) return false
 
         var kotlinObjectChecked = false
         var kotlinObjectInstance: Any? = null
+        var hasPedroTuner = false
 
         for (i in methods.indices) {
             val method = methods[i]
+
+            if (pedroTunerAnnotation != null && !hasPedroTuner && method.isAnnotationPresent(pedroTunerAnnotation)) {
+                hasPedroTuner = true
+            }
 
             if (scanRegistrars && method.isAnnotationPresent(OpModeRegistrar::class.java)) {
                 val mods = method.modifiers
@@ -616,6 +740,7 @@ internal object ClassScanner {
                 if (isAfter) afterOut.add(hook)
             }
         }
+        return hasPedroTuner
     }
 
     private fun resolveKotlinObjectInstance(clazz: Class<*>): Any? {
