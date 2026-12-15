@@ -16,6 +16,7 @@ data class DashboardRefreshContext(
     val panelsClasses: List<Class<*>>,
     val pedroTunerClasses: List<Class<*>>,
     val ftcDashboardClasses: List<Class<*>>,
+    val forceReload: Boolean = false,
 )
 
 /**

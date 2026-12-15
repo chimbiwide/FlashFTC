@@ -233,6 +233,26 @@ internal object ClassScanner {
         return Array(n) { i -> outcomes[i] ?: tryLoadClass(classLoader, candidates[i]) }
     }
 
+    /**
+     * Best-effort parallel class pre-definition/linking (`initialize = false`, zero `<clinit>`
+     * side effects) across the shared 4-core `FlashFTC-Loader` daemon pool.
+     */
+    internal fun preloadClasses(
+        classNames: List<String>,
+        classLoader: ClassLoader,
+    ) {
+        val n = classNames.size
+        if (n < 2) {
+            if (n == 1) {
+                runCatching { classLoader.loadClass(classNames[0]) }
+            }
+            return
+        }
+        runParallelIndexLoop(n) { idx ->
+            runCatching { classLoader.loadClass(classNames[idx]) }
+        }
+    }
+
     private fun runParallelIndexLoop(count: Int, task: (Int) -> Unit) {
         val nextIndex = AtomicInteger(0)
         val workerCount = minOf(LOADER_THREAD_COUNT, count)

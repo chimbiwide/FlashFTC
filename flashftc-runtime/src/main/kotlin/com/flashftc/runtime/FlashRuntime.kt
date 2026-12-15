@@ -51,6 +51,7 @@ class FlashRuntime private constructor(private val appContext: Context) : HotRel
     private val dexLoader = DexPayloadLoader(appContext)
     private val persistence = StatePersistence(appContext)
     private val swapper = OpModeHotSwapper(appContext)
+    private val feedback = DriverStationFeedback(appContext)
     private val dashboardRegistry = DashboardAdapterRegistry()
     private val lifecycleGuard = LifecycleGuard { pending ->
         applyPendingSwapNow(pending)
@@ -78,6 +79,9 @@ class FlashRuntime private constructor(private val appContext: Context) : HotRel
 
     @Volatile
     private var lastError: String? = null
+
+    @Volatile
+    private var pendingShowToast: Boolean = true
 
     val isHotLoaded: Boolean get() = activeGeneration != null
     val currentGenerationId: String? get() = activeGeneration?.manifest?.generationId
@@ -128,6 +132,7 @@ class FlashRuntime private constructor(private val appContext: Context) : HotRel
         server.stop()
         lifecycleGuard.shutdown()
         swapper.shutdown()
+        feedback.shutdown()
         bootRestoreExecutor.shutdownNow()
         persistenceExecutor.shutdown()
         runCatching { persistenceExecutor.awaitTermination(500, TimeUnit.MILLISECONDS) }
@@ -163,6 +168,8 @@ class FlashRuntime private constructor(private val appContext: Context) : HotRel
                         schedulePersist = false,
                         isBootRestore = false,
                         skipShaVerification = true,
+                        showToast = false,
+                        notifyFeedback = false,
                     )
                 }
                 return@execute
@@ -183,6 +190,8 @@ class FlashRuntime private constructor(private val appContext: Context) : HotRel
                 schedulePersist = false,
                 isBootRestore = true,
                 skipShaVerification = true,
+                showToast = false,
+                notifyFeedback = false,
             )
             if (result.status == DeployStatus.ERROR) {
                 RobotLog.ee(
@@ -217,6 +226,7 @@ class FlashRuntime private constructor(private val appContext: Context) : HotRel
             lastError = lastError,
             deltaDepth = current?.deltaDepth ?: 0,
             detectedDashboards = detectedDashboards,
+            activeWarning = feedback.currentWarning(),
         )
     }
 
@@ -257,11 +267,30 @@ class FlashRuntime private constructor(private val appContext: Context) : HotRel
         )
     }
 
+    override fun onDeployError(message: String) {
+        lastError = message
+        feedback.notifyError(message)
+    }
+
     override fun handleIncomingDeploy(
         manifest: FlashManifest,
         dexBytes: ByteArray,
         forceStop: Boolean,
         forceReload: Boolean,
+    ): DeployResult = handleIncomingDeploy(
+        manifest = manifest,
+        dexBytes = dexBytes,
+        forceStop = forceStop,
+        forceReload = forceReload,
+        showToast = true,
+    )
+
+    override fun handleIncomingDeploy(
+        manifest: FlashManifest,
+        dexBytes: ByteArray,
+        forceStop: Boolean,
+        forceReload: Boolean,
+        showToast: Boolean,
     ): DeployResult {
         val t0 = System.nanoTime()
         // Compute SHA-256 ONCE per deploy and verify manifest integrity up front
@@ -270,6 +299,7 @@ class FlashRuntime private constructor(private val appContext: Context) : HotRel
             val msg = "DEX SHA-256 mismatch: manifest=${manifest.sha256}, actual=$incomingSha"
             lastError = msg
             RobotLog.ee(TAG, "%s", msg)
+            feedback.notifyError(msg)
             return DeployResult(
                 status = DeployStatus.ERROR,
                 message = msg,
@@ -306,6 +336,8 @@ class FlashRuntime private constructor(private val appContext: Context) : HotRel
                     (normalizedManifest.deltaBaseSha256 == null ||
                         current.manifest.deltaBaseSha256.equals(normalizedManifest.deltaBaseSha256, ignoreCase = true))
                 if (isSameFull || isSameDelta) {
+                    lastError = null
+                    feedback.notifyUnchanged()
                     return@synchronized DeployResult(
                         status = DeployStatus.UNCHANGED,
                         message = "Payload SHA-256 matches active generation ${current.manifest.generationId}",
@@ -323,6 +355,7 @@ class FlashRuntime private constructor(private val appContext: Context) : HotRel
                     manifest = normalizedManifest,
                     dexBytes = dexBytes,
                     t0 = t0,
+                    showToast = showToast,
                 )
             }
 
@@ -352,6 +385,8 @@ class FlashRuntime private constructor(private val appContext: Context) : HotRel
                             deltaDexBytes = dexBytes,
                             baseGeneration = current!!,
                             t0 = t0,
+                            showToast = showToast,
+                            forceReload = forceReload,
                         )
                     }
                 }
@@ -366,6 +401,9 @@ class FlashRuntime private constructor(private val appContext: Context) : HotRel
                 isBootRestore = false,
                 skipShaVerification = true,
                 t0 = t0,
+                showToast = showToast,
+                notifyFeedback = true,
+                forceReload = forceReload,
             )
         }
     }
@@ -374,6 +412,7 @@ class FlashRuntime private constructor(private val appContext: Context) : HotRel
         manifest: FlashManifest,
         dexBytes: ByteArray,
         t0: Long,
+        showToast: Boolean,
     ): DeployResult {
         val currentClearEpoch = clearEpoch.get()
         val existingPending = lifecycleGuard.peekPending()
@@ -454,7 +493,9 @@ class FlashRuntime private constructor(private val appContext: Context) : HotRel
             layerSources = persistSources,
             keepArtifactNames = emptySet(),
         )
+        pendingShowToast = showToast
         lifecycleGuard.enqueue(pending)
+        feedback.notifyQueued(showToast = showToast)
         val activeName = lifecycleGuard.activeOpModeName()
         RobotLog.ii(
             TAG,
@@ -493,6 +534,8 @@ class FlashRuntime private constructor(private val appContext: Context) : HotRel
                 )
                 return
             }
+            val showToast = pendingShowToast
+            pendingShowToast = true
             applyLoadedStackLocked(
                 manifest = pending.manifest,
                 dexLayers = pending.dexLayers,
@@ -502,6 +545,11 @@ class FlashRuntime private constructor(private val appContext: Context) : HotRel
                 isBootRestore = false,
                 skipShaVerification = true,
                 t0 = System.nanoTime(),
+                showToast = showToast,
+                notifyFeedback = true,
+                // Always run full dashboard refresh after queued/coalesced swaps (earlier queued layers
+                // may have touched dashboard classes even if the latest queued delta did not).
+                forceReload = true,
             )
         }
     }
@@ -514,6 +562,8 @@ class FlashRuntime private constructor(private val appContext: Context) : HotRel
         schedulePersist: Boolean,
         isBootRestore: Boolean,
         skipShaVerification: Boolean,
+        showToast: Boolean = true,
+        notifyFeedback: Boolean = true,
     ): DeployResult {
         val t0 = System.nanoTime()
         return synchronized(swapLock) {
@@ -526,6 +576,9 @@ class FlashRuntime private constructor(private val appContext: Context) : HotRel
                 isBootRestore = isBootRestore,
                 skipShaVerification = skipShaVerification,
                 t0 = t0,
+                showToast = showToast,
+                notifyFeedback = notifyFeedback,
+                forceReload = true,
             )
         }
     }
@@ -535,6 +588,8 @@ class FlashRuntime private constructor(private val appContext: Context) : HotRel
         deltaDexBytes: ByteArray,
         baseGeneration: LoadedGeneration,
         t0: Long,
+        showToast: Boolean,
+        forceReload: Boolean = false,
     ): DeployResult {
         return try {
             val parentCl = parentClassLoader()
@@ -550,13 +605,18 @@ class FlashRuntime private constructor(private val appContext: Context) : HotRel
                 schedulePersist = true,
                 isBootRestore = false,
                 t0 = t0,
+                showToast = showToast,
+                notifyFeedback = true,
+                forceReload = forceReload,
             )
         } catch (t: Throwable) {
+            val message = "Delta hot-load failed: ${t.message ?: t.javaClass.simpleName}"
             lastError = "${t.javaClass.simpleName}: ${t.message}"
             RobotLog.ee(TAG, t, "FlashFTC delta hot-load failed for generation %s", manifest.generationId)
+            feedback.notifyError(message)
             DeployResult(
                 status = DeployStatus.ERROR,
-                message = "Delta hot-load failed: ${t.message ?: t.javaClass.simpleName}",
+                message = message,
                 generationId = manifest.generationId,
                 sha256 = manifest.sha256,
                 reloadTimeMs = (System.nanoTime() - t0) / 1_000_000L,
@@ -576,6 +636,9 @@ class FlashRuntime private constructor(private val appContext: Context) : HotRel
         isBootRestore: Boolean,
         skipShaVerification: Boolean,
         t0: Long,
+        showToast: Boolean = true,
+        notifyFeedback: Boolean = true,
+        forceReload: Boolean = false,
     ): DeployResult {
         return try {
             val parentCl = parentClassLoader()
@@ -592,13 +655,20 @@ class FlashRuntime private constructor(private val appContext: Context) : HotRel
                 schedulePersist = schedulePersist,
                 isBootRestore = isBootRestore,
                 t0 = t0,
+                showToast = showToast,
+                notifyFeedback = notifyFeedback,
+                forceReload = forceReload,
             )
         } catch (t: Throwable) {
+            val message = "Hot-load failed: ${t.message ?: t.javaClass.simpleName}"
             lastError = "${t.javaClass.simpleName}: ${t.message}"
             RobotLog.ee(TAG, t, "FlashFTC hot-load failed for generation %s", manifest.generationId)
+            if (notifyFeedback) {
+                feedback.notifyError(message)
+            }
             DeployResult(
                 status = DeployStatus.ERROR,
-                message = "Hot-load failed: ${t.message ?: t.javaClass.simpleName}",
+                message = message,
                 generationId = manifest.generationId,
                 sha256 = manifest.sha256,
                 reloadTimeMs = (System.nanoTime() - t0) / 1_000_000L,
@@ -614,6 +684,9 @@ class FlashRuntime private constructor(private val appContext: Context) : HotRel
         schedulePersist: Boolean,
         isBootRestore: Boolean,
         t0: Long,
+        showToast: Boolean = true,
+        notifyFeedback: Boolean = true,
+        forceReload: Boolean = false,
     ): DeployResult {
         val manifest = loaded.manifest
 
@@ -663,6 +736,7 @@ class FlashRuntime private constructor(private val appContext: Context) : HotRel
                     panelsClasses = scanResult.panelsClasses,
                     pedroTunerClasses = scanResult.pedroTunerClasses,
                     ftcDashboardClasses = scanResult.ftcDashboardClasses,
+                    forceReload = forceReload,
                 ),
             )
         } else {
@@ -692,6 +766,15 @@ class FlashRuntime private constructor(private val appContext: Context) : HotRel
             )
         } else if (loaded.keepArtifactNames.isNotEmpty()) {
             scheduleCleanupAsync(loaded.keepArtifactNames)
+        }
+
+        if (notifyFeedback) {
+            feedback.notifyApplied(
+                reloadMs = elapsedMs,
+                opModeCount = registeredOpModes.size,
+                refreshedDashboards = dashboardOutcome.refreshedDashboards,
+                showToast = showToast,
+            )
         }
 
         RobotLog.ii(
@@ -740,7 +823,9 @@ class FlashRuntime private constructor(private val appContext: Context) : HotRel
     /**
      * Clears persisted hot-loaded bundles and restores the base APK's original OpModes live.
      */
-    override fun clearHotLoad(): DeployResult {
+    override fun clearHotLoad(): DeployResult = clearHotLoad(showToast = true)
+
+    override fun clearHotLoad(showToast: Boolean): DeployResult {
         val t0 = System.nanoTime()
         return synchronized(swapLock) {
             try {
@@ -748,6 +833,7 @@ class FlashRuntime private constructor(private val appContext: Context) : HotRel
                     ?.ifEmpty { lastHotReloadPackages }
                     ?: lastHotReloadPackages
                 clearEpoch.incrementAndGet()
+                pendingShowToast = true
                 lifecycleGuard.clearPending()
                 invokeBeforeReloadHooks()
                 persistEpoch.incrementAndGet()
@@ -774,6 +860,8 @@ class FlashRuntime private constructor(private val appContext: Context) : HotRel
                     runCatching { listener.onHotReloadCleared() }
                 }
 
+                feedback.notifyCleared(showToast = showToast)
+
                 DeployResult(
                     status = DeployStatus.CLEARED,
                     message = "Cleared hot-loaded code and restored ${restored.size} base-APK OpMode(s).",
@@ -784,10 +872,12 @@ class FlashRuntime private constructor(private val appContext: Context) : HotRel
                     dashboardRefreshMs = dashClearMs,
                 )
             } catch (t: Throwable) {
+                val message = "Failed to clear hot-loaded code: ${t.message ?: t.javaClass.simpleName}"
                 lastError = "${t.javaClass.simpleName}: ${t.message}"
+                feedback.notifyError(message)
                 DeployResult(
                     status = DeployStatus.ERROR,
-                    message = "Failed to clear hot-loaded code: ${t.message ?: t.javaClass.simpleName}",
+                    message = message,
                     errorDetails = t.stackTraceToString(),
                 )
             }

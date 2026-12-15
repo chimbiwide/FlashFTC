@@ -418,6 +418,110 @@ class PersistentFlashSessionTest {
         }
     }
 
+    @Test
+    fun `toast query parameter is omitted by default and appended as toast=false only when disabled on deploy and clear`() {
+        val capturedPaths = CopyOnWriteArrayList<String>()
+        val server = startMockKeepAliveAdbServer(
+            handler = { req ->
+                capturedPaths.add("${req.method} ${req.path}")
+                when {
+                    req.path.startsWith("/flash/deploy") -> {
+                        val (manifest, _) = decodeDeployBody(req.body, req.contentEncoding)
+                        MockHttpReply(
+                            200,
+                            DeployResult(DeployStatus.APPLIED, "Applied", manifest.generationId, manifest.sha256).toJson(),
+                        )
+                    }
+                    req.path.startsWith("/flash/clear") ->
+                        MockHttpReply(200, DeployResult(DeployStatus.CLEARED, "Cleared").toJson())
+                    else -> MockHttpReply(404, "{}")
+                }
+            },
+        )
+
+        try {
+            val proto = AdbProtocol(host = "127.0.0.1", port = server.port)
+            val client = FlashTransportClient(proto, serverPort = 18345)
+            val device = AdbDevice("de55d91bca8a7af5", "device", TransportType.USB, model = "Control_Hub_v1_0")
+            val dex = "toast-test-dex".toByteArray()
+            val manifest = sampleManifest("gen-toast", dex)
+
+            client.deployDirect(device, manifest, dex)
+            client.deployDirect(device, manifest, dex, toast = false)
+            client.deployDirect(device, manifest, dex, forceStop = true, forceReload = true, toast = false)
+            client.clear(device.serial)
+            client.clear(device.serial, toast = false)
+
+            assertEquals(
+                listOf(
+                    "POST /flash/deploy",
+                    "POST /flash/deploy?toast=false",
+                    "POST /flash/deploy?forceStop=true&force=true&toast=false",
+                    "POST /flash/clear",
+                    "POST /flash/clear?toast=false",
+                ),
+                capturedPaths.toList(),
+            )
+        } finally {
+            server.close()
+        }
+    }
+
+    @Test
+    fun `getStatus parses activeWarning when set, null when clear, and null on legacy hub responses`() {
+        val step = AtomicInteger(0)
+        val server = startMockKeepAliveAdbServer(
+            handler = { req ->
+                if (req.method == "GET" && req.path == "/flash/status") {
+                    when (step.getAndIncrement()) {
+                        0 -> MockHttpReply(
+                            200,
+                            RuntimeStatus(
+                                hotLoaded = true,
+                                generationId = "gen-1",
+                                sha256 = "sha1",
+                                activeWarning = "FlashFTC hot-load error: Unsupported Content-Encoding: br",
+                            ).toJson(),
+                        )
+                        1 -> MockHttpReply(
+                            200,
+                            RuntimeStatus(
+                                hotLoaded = true,
+                                generationId = "gen-1",
+                                sha256 = "sha1",
+                                activeWarning = null,
+                            ).toJson(),
+                        )
+                        else -> MockHttpReply(
+                            200,
+                            """{"protocolVersion":1,"runtimeVersion":"0.1.0","hotLoaded":false}""",
+                        )
+                    }
+                } else {
+                    MockHttpReply(404, "{}")
+                }
+            },
+        )
+
+        try {
+            val proto = AdbProtocol(host = "127.0.0.1", port = server.port)
+            val client = FlashTransportClient(proto, serverPort = 18345)
+            client.openSession("de55d91bca8a7af5").use { session ->
+                val s1 = session.getStatus()
+                assertEquals("FlashFTC hot-load error: Unsupported Content-Encoding: br", s1.activeWarning)
+
+                val s2 = session.getStatus()
+                assertNull(s2.activeWarning)
+
+                val s3 = session.getStatus()
+                assertNull(s3.activeWarning)
+                assertEquals(1, session.connectCount)
+            }
+        } finally {
+            server.close()
+        }
+    }
+
     private fun sampleManifest(genId: String, dex: ByteArray) = FlashManifest(
         generationId = genId,
         sha256 = FlashConstants.sha256Hex(dex),

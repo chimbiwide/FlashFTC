@@ -51,6 +51,7 @@ data class FlashManifest(
     val panelsConfigClasses: List<String> = emptyList(),
     val pedroTunerClasses: List<String> = emptyList(),
     val ftcDashboardConfigClasses: List<String> = emptyList(),
+    val pedroTunerUnchanged: Boolean = false,
 ) {
     val isDelta: Boolean
         get() = !deltaBaseGenerationId.isNullOrBlank()
@@ -80,6 +81,7 @@ data class FlashManifest(
             "panelsConfigClasses" to panelsConfigClasses,
             "pedroTunerClasses" to pedroTunerClasses,
             "ftcDashboardConfigClasses" to ftcDashboardConfigClasses,
+            "pedroTunerUnchanged" to pedroTunerUnchanged,
         )
     )
 
@@ -110,6 +112,7 @@ data class FlashManifest(
                 panelsConfigClasses = map.stringList("panelsConfigClasses"),
                 pedroTunerClasses = map.stringList("pedroTunerClasses"),
                 ftcDashboardConfigClasses = map.stringList("ftcDashboardConfigClasses"),
+                pedroTunerUnchanged = map.booleanOrDefault("pedroTunerUnchanged", false),
             )
         }
     }
@@ -237,6 +240,7 @@ data class RuntimeStatus(
     val lastError: String? = null,
     val deltaDepth: Int = 0,
     val detectedDashboards: List<String> = emptyList(),
+    val activeWarning: String? = null,
 ) {
     fun toJson(): String = MiniJson.encodeObject(
         linkedMapOf(
@@ -256,6 +260,7 @@ data class RuntimeStatus(
             "lastError" to lastError,
             "deltaDepth" to deltaDepth,
             "detectedDashboards" to detectedDashboards,
+            "activeWarning" to activeWarning,
         )
     )
 
@@ -283,6 +288,7 @@ data class RuntimeStatus(
                 lastError = map["lastError"] as? String,
                 deltaDepth = map.intOrDefault("deltaDepth", 0),
                 detectedDashboards = map.stringList("detectedDashboards"),
+                activeWarning = map.nonBlankStringOrNull("activeWarning"),
             )
         }
     }

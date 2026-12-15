@@ -676,6 +676,179 @@ class PedroTunerAdapterTest {
         }
     }
 
+    @Test
+    fun `delta pedroTunerUnchanged skips redundant tuner invocation soundly and preserves base-APK rollback IDs`() {
+        createPedroSandbox("delta-skip-soundness").use { sandbox ->
+            val adapter = PedroTunerAdapter()
+            sandbox.registerLibraryProcedure("SDK Builtin Tuner", "lib-builtin")
+            sandbox.scanBaseTeamCodeTuners()
+
+            val baseEntries = sandbox.snapshotRegisteredProcedures()
+            val baseLib = baseEntries.first { it.name == "SDK Builtin Tuner" }
+            val baseMec = baseEntries.first { it.name == "Mecanum Tuner" }
+            val basePin = baseEntries.first { it.name == "Pinpoint Custom Name" }
+
+            fun compileCountingGeneration(genName: String, tag: String): ChildFirstTestClassLoader =
+                sandbox.compileHotGeneration(
+                    name = genName,
+                    sources = mapOf(
+                        "org/firstinspires/ftc/teamcode/pedro/procedures/MecanumTuner.java" to """
+                            package org.firstinspires.ftc.teamcode.pedro.procedures;
+                            import com.pedropathing.tuning.autotune.Procedure;
+                            public class MecanumTuner extends Procedure {
+                                public MecanumTuner() { super("Mecanum Tuner", "$tag-mec"); }
+                                @Override public void run() {}
+                            }
+                        """.trimIndent(),
+                        "org/firstinspires/ftc/teamcode/pedro/procedures/PinpointTuner.java" to """
+                            package org.firstinspires.ftc.teamcode.pedro.procedures;
+                            import com.pedropathing.tuning.autotune.Procedure;
+                            public class PinpointTuner extends Procedure {
+                                public PinpointTuner() { super("Pinpoint Tuner", "$tag-pin"); }
+                                @Override public void run() {}
+                            }
+                        """.trimIndent(),
+                        "org/firstinspires/ftc/teamcode/pedro/Tuning.java" to """
+                            package org.firstinspires.ftc.teamcode.pedro;
+                            import com.pedropathing.tuning.autotune.Procedure;
+                            import com.pedropathing.tuning.autotune.Tuner;
+                            import org.firstinspires.ftc.teamcode.pedro.procedures.MecanumTuner;
+                            import org.firstinspires.ftc.teamcode.pedro.procedures.PinpointTuner;
+                            public class Tuning {
+                                public static int invokeCount = 0;
+                                public static void helperNotAnnotated() { invokeCount += 100; }
+                                @Tuner
+                                public static Procedure mecanumTuner() { invokeCount++; return new MecanumTuner(); }
+                                @Tuner(name = "Pinpoint Hot")
+                                public static Procedure pinpointTuner() { invokeCount++; return new PinpointTuner(); }
+                            }
+                        """.trimIndent(),
+                    ),
+                )
+
+            compileCountingGeneration("g0", "v0").use { cl0 ->
+                compileCountingGeneration("g1", "v1").use { cl1 ->
+                    compileCountingGeneration("g2", "v2").use { cl2 ->
+                        val tuning0 = cl0.loadClass("org.firstinspires.ftc.teamcode.pedro.Tuning")
+                        val tuning1 = cl1.loadClass("org.firstinspires.ftc.teamcode.pedro.Tuning")
+                        val tuning2 = cl2.loadClass("org.firstinspires.ftc.teamcode.pedro.Tuning")
+
+                        // 1. Even if a first deploy claims pedroTunerUnchanged=true on a delta, MUST NOT skip before base snapshot!
+                        val r0 = adapter.onHotReload(
+                            refreshContext(
+                                classLoader = cl0,
+                                pedroTunerClasses = listOf(tuning0),
+                                isDelta = false,
+                                pedroTunerUnchanged = true,
+                            )
+                        )
+                        assertEquals(2, r0.refreshedCount)
+                        assertEquals(2, tuning0.getField("invokeCount").getInt(null))
+                        val afterG0 = sandbox.snapshotRegisteredProcedures()
+                        val hotMec0 = afterG0.first { it.name == "Mecanum Tuner" }
+                        val hotPin0 = afterG0.first { it.name == "Pinpoint Hot" }
+                        assertSame(cl0, hotMec0.procedure.javaClass.classLoader)
+
+                        // 2. Unchanged delta (e.g., unrelated TeleOp edit) -> skips factory invocation cleanly!
+                        val rSkip = adapter.onHotReload(
+                            refreshContext(
+                                classLoader = cl1,
+                                pedroTunerClasses = listOf(tuning1),
+                                isDelta = true,
+                                pedroTunerUnchanged = true,
+                            )
+                        )
+                        assertEquals(0, rSkip.refreshedCount)
+                        assertTrue(rSkip.details?.contains("delta skipped") == true, "Expected delta skip details: ${rSkip.details}")
+                        assertEquals(0, tuning1.getField("invokeCount").getInt(null), "Skipped delta must not invoke @Tuner factories")
+                        val afterSkip = sandbox.snapshotRegisteredProcedures()
+                        assertSame(hotMec0.rawEntry, afterSkip.first { it.name == "Mecanum Tuner" }.rawEntry)
+                        assertSame(hotPin0.rawEntry, afterSkip.first { it.name == "Pinpoint Hot" }.rawEntry)
+                        assertSame(baseLib.rawEntry, afterSkip.first { it.name == "SDK Builtin Tuner" }.rawEntry)
+
+                        // 3. forceReload=true MUST override delta skip and refresh from cl1!
+                        val rForce = adapter.onHotReload(
+                            refreshContext(
+                                classLoader = cl1,
+                                pedroTunerClasses = listOf(tuning1),
+                                isDelta = true,
+                                pedroTunerUnchanged = true,
+                                forceReload = true,
+                            )
+                        )
+                        assertEquals(2, rForce.refreshedCount)
+                        assertEquals(2, tuning1.getField("invokeCount").getInt(null))
+                        val afterForce = sandbox.snapshotRegisteredProcedures()
+                        assertSame(cl1, afterForce.first { it.name == "Mecanum Tuner" }.procedure.javaClass.classLoader)
+                        assertEquals("v1-mec", afterForce.first { it.name == "Mecanum Tuner" }.description)
+                        assertAdapterHoldsNoStrongReferenceToClassLoader(adapter, cl0)
+
+                        // 4. Delta with pedroTunerUnchanged=false (e.g., helper/Constants changed) -> MUST refresh from cl2!
+                        val rChanged = adapter.onHotReload(
+                            refreshContext(
+                                classLoader = cl2,
+                                pedroTunerClasses = listOf(tuning2),
+                                isDelta = true,
+                                pedroTunerUnchanged = false,
+                            )
+                        )
+                        assertEquals(2, rChanged.refreshedCount)
+                        assertEquals(2, tuning2.getField("invokeCount").getInt(null))
+                        val afterChanged = sandbox.snapshotRegisteredProcedures()
+                        assertSame(cl2, afterChanged.first { it.name == "Mecanum Tuner" }.procedure.javaClass.classLoader)
+                        assertEquals("v2-mec", afterChanged.first { it.name == "Mecanum Tuner" }.description)
+                        assertAdapterHoldsNoStrongReferenceToClassLoader(adapter, cl1)
+
+                        // 5. External TunerRegistrar.deregisterAll() invalidates live entries -> MUST NOT skip!
+                        sandbox.deregisterAllProcedures()
+                        val rRecovered = adapter.onHotReload(
+                            refreshContext(
+                                classLoader = cl2,
+                                pedroTunerClasses = listOf(tuning2),
+                                isDelta = true,
+                                pedroTunerUnchanged = true,
+                            )
+                        )
+                        assertEquals(2, rRecovered.refreshedCount)
+                        assertEquals(4, tuning2.getField("invokeCount").getInt(null))
+                        assertEquals(2, sandbox.snapshotRegisteredProcedures().size)
+
+                        // 6. Another unchanged delta skip followed by onClear() -> MUST restore EXACT base-APK entries & IDs!
+                        val rSkipBeforeClear = adapter.onHotReload(
+                            refreshContext(
+                                classLoader = cl1,
+                                pedroTunerClasses = listOf(tuning1),
+                                isDelta = true,
+                                pedroTunerUnchanged = true,
+                            )
+                        )
+                        assertEquals(0, rSkipBeforeClear.refreshedCount)
+
+                        adapter.onClear(allocateStubContext(), sandbox.parentClassLoader, HOT_PACKAGES)
+                        val restored = sandbox.snapshotRegisteredProcedures()
+                        assertSame(baseMec.rawEntry, restored.first { it.name == "Mecanum Tuner" }.rawEntry)
+                        assertEquals(baseMec.id, restored.first { it.name == "Mecanum Tuner" }.id)
+                        assertSame(basePin.rawEntry, restored.first { it.name == "Pinpoint Custom Name" }.rawEntry)
+                        assertEquals(basePin.id, restored.first { it.name == "Pinpoint Custom Name" }.id)
+                        assertAdapterHoldsNoStrongReferenceToClassLoader(adapter, cl2)
+
+                        // 7. After onClear(), a delta with pedroTunerUnchanged=true MUST NOT skip (hasCompletedHotReload=false)!
+                        val rAfterClear = adapter.onHotReload(
+                            refreshContext(
+                                classLoader = cl1,
+                                pedroTunerClasses = listOf(tuning1),
+                                isDelta = true,
+                                pedroTunerUnchanged = true,
+                            )
+                        )
+                        assertEquals(2, rAfterClear.refreshedCount)
+                        assertEquals(4, tuning1.getField("invokeCount").getInt(null))
+                    }
+                }
+            }
+        }
+    }
+
     // -------------------------------------------------------------------------
     // Sandbox & Helpers
     // -------------------------------------------------------------------------
@@ -746,6 +919,11 @@ class PedroTunerAdapterTest {
         fun getProcedureById(id: String): Any? {
             val registrar = parentClassLoader.loadClass("com.pedropathing.tuning.autotune.TunerRegistrar")
             return registrar.getMethod("getProcedure", String::class.java).invoke(null, id)
+        }
+
+        fun deregisterAllProcedures() {
+            val registrar = parentClassLoader.loadClass("com.pedropathing.tuning.autotune.TunerRegistrar")
+            registrar.getMethod("deregisterAll").invoke(null)
         }
 
         fun startSession(procedure: Any) {
@@ -904,6 +1082,9 @@ class PedroTunerAdapterTest {
     private fun refreshContext(
         classLoader: ClassLoader,
         pedroTunerClasses: List<Class<*>>,
+        isDelta: Boolean = false,
+        pedroTunerUnchanged: Boolean = false,
+        forceReload: Boolean = false,
     ): DashboardRefreshContext = DashboardRefreshContext(
         appContext = allocateStubContext(),
         classLoader = classLoader,
@@ -914,7 +1095,12 @@ class PedroTunerAdapterTest {
             classCount = pedroTunerClasses.size,
             buildTimestampMs = 1_765_000_000_000L,
             hotReloadPackages = HOT_PACKAGES,
+            deltaBaseGenerationId = if (isDelta) "gen-pedro-base" else null,
+            deltaBaseSha256 = if (isDelta) "fedcba9876543210" else null,
+            deltaDepth = if (isDelta) 1 else 0,
+            deltaClassCount = if (isDelta) 1 else 0,
             pedroTunerClasses = pedroTunerClasses.map { it.name },
+            pedroTunerUnchanged = pedroTunerUnchanged,
             preIndexed = true,
         ),
         hotReloadPackages = HOT_PACKAGES,
@@ -922,6 +1108,7 @@ class PedroTunerAdapterTest {
         panelsClasses = emptyList(),
         pedroTunerClasses = pedroTunerClasses,
         ftcDashboardClasses = emptyList(),
+        forceReload = forceReload,
     )
 
     private fun allocateStubContext(): Context {

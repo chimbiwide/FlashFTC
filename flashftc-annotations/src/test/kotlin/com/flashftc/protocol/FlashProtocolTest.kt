@@ -224,6 +224,57 @@ class FlashProtocolTest {
     }
 
     @Test
+    fun `activeWarning and pedroTunerUnchanged round-trip cleanly and stay backward compatible`() {
+        val statusWithWarning = RuntimeStatus(
+            hotLoaded = true,
+            generationId = "gen-warn-1",
+            sha256 = "abcdef012345",
+            lastError = "Unsupported Content-Encoding: br",
+            activeWarning = "FlashFTC hot-load error: Unsupported Content-Encoding: br",
+            detectedDashboards = listOf("Panels", "Pedro"),
+        )
+        val statusJson = statusWithWarning.toJson()
+        assertTrue(statusJson.contains("\"activeWarning\":\"FlashFTC hot-load error: Unsupported Content-Encoding: br\""))
+        val parsedWarning = RuntimeStatus.fromJson(statusJson)
+        assertEquals(statusWithWarning, parsedWarning)
+        assertEquals("FlashFTC hot-load error: Unsupported Content-Encoding: br", parsedWarning.activeWarning)
+
+        val statusClear = RuntimeStatus(hotLoaded = false, activeWarning = null)
+        val clearJson = statusClear.toJson()
+        assertTrue(clearJson.contains("\"activeWarning\":null"))
+        assertNull(RuntimeStatus.fromJson(clearJson).activeWarning)
+
+        // Legacy hub status JSON omitting activeWarning or sending blank string normalizes cleanly to null
+        assertNull(RuntimeStatus.fromJson("""{"hotLoaded":true,"generationId":"old-hub"}""").activeWarning)
+        assertNull(RuntimeStatus.fromJson("""{"hotLoaded":true,"activeWarning":""}""").activeWarning)
+        assertNull(RuntimeStatus.fromJson("""{"hotLoaded":true,"activeWarning":"   "}""").activeWarning)
+
+        // FlashManifest pedroTunerUnchanged round-trip and legacy default (false)
+        val deltaManifest = FlashManifest(
+            generationId = "gen-delta-pedro-skip",
+            sha256 = "deadbeef",
+            dexSizeBytes = 2048L,
+            classCount = 20,
+            buildTimestampMs = 1_765_000_020_000L,
+            hotReloadPackages = listOf("org.firstinspires.ftc.teamcode"),
+            deltaBaseGenerationId = "gen-base-0",
+            deltaBaseSha256 = "01234567",
+            deltaDepth = 1,
+            deltaClassCount = 1,
+            pedroTunerClasses = listOf("org.firstinspires.ftc.teamcode.pedro.Tuning"),
+            pedroTunerUnchanged = true,
+        )
+        val parsedDelta = FlashManifest.fromJson(deltaManifest.toJson())
+        assertEquals(deltaManifest, parsedDelta)
+        assertTrue(parsedDelta.pedroTunerUnchanged)
+
+        val legacyManifest = FlashManifest.fromJson(
+            """{"protocolVersion":1,"generationId":"legacy","sha256":"abcd","dexSizeBytes":128,"classCount":4,"buildTimestampMs":1,"hotReloadPackages":["org.firstinspires.ftc.teamcode"]}"""
+        )
+        assertFalse(legacyManifest.pedroTunerUnchanged)
+    }
+
+    @Test
     fun `dex class name reader parses single dex and multi-dex zip`() {
         val dex1 = buildMinimalDex(
             listOf(

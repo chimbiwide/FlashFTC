@@ -106,9 +106,10 @@ class PersistentFlashSession @JvmOverloads constructor(
         forceStop: Boolean = false,
         forceReload: Boolean = false,
         compress: Boolean = false,
+        toast: Boolean = true,
     ): DeployResult {
         val manifestBytes = manifest.toJson().toByteArray(StandardCharsets.UTF_8)
-        val path = buildDeployPath(forceStop, forceReload)
+        val path = buildDeployPath(forceStop, forceReload, toast)
         val response = streamDeployRequest(
             path = path,
             manifestBytes = manifestBytes,
@@ -130,6 +131,7 @@ class PersistentFlashSession @JvmOverloads constructor(
         forceStop: Boolean = false,
         forceReload: Boolean = false,
         compress: Boolean? = null,
+        toast: Boolean = true,
     ): DeployResult {
         val useGzip = compress ?: FlashTransportClient.shouldAutoCompress(device.transport, dexBytes.size)
         return deploy(
@@ -138,6 +140,7 @@ class PersistentFlashSession @JvmOverloads constructor(
             forceStop = forceStop,
             forceReload = forceReload,
             compress = useGzip,
+            toast = toast,
         )
     }
 
@@ -156,6 +159,7 @@ class PersistentFlashSession @JvmOverloads constructor(
         forceReload: Boolean = false,
         compress: Boolean = false,
         onDeltaMismatch: ((DeployResult) -> Unit)? = null,
+        toast: Boolean = true,
     ): DeployResult {
         val deltaResult = deploy(
             manifest = manifest,
@@ -163,6 +167,7 @@ class PersistentFlashSession @JvmOverloads constructor(
             forceStop = forceStop,
             forceReload = forceReload,
             compress = compress,
+            toast = toast,
         )
         if (deltaResult.status != DeployStatus.DELTA_BASE_MISMATCH) {
             return deltaResult
@@ -175,6 +180,7 @@ class PersistentFlashSession @JvmOverloads constructor(
             forceStop = forceStop,
             forceReload = forceReload,
             compress = compress,
+            toast = toast,
         )
     }
 
@@ -192,6 +198,7 @@ class PersistentFlashSession @JvmOverloads constructor(
         forceReload: Boolean = false,
         compress: Boolean? = null,
         onDeltaMismatch: ((DeployResult) -> Unit)? = null,
+        toast: Boolean = true,
     ): DeployResult {
         val deltaResult = deployDirect(
             device = device,
@@ -200,6 +207,7 @@ class PersistentFlashSession @JvmOverloads constructor(
             forceStop = forceStop,
             forceReload = forceReload,
             compress = compress,
+            toast = toast,
         )
         if (deltaResult.status != DeployStatus.DELTA_BASE_MISMATCH) {
             return deltaResult
@@ -213,12 +221,15 @@ class PersistentFlashSession @JvmOverloads constructor(
             forceStop = forceStop,
             forceReload = forceReload,
             compress = compress,
+            toast = toast,
         )
     }
 
     /** Clears persisted hot-loaded code on the Control Hub and restores base-APK OpModes live. */
-    fun clear(): DeployResult {
-        val response = httpRequest(method = "POST", path = "/flash/clear")
+    @JvmOverloads
+    fun clear(toast: Boolean = true): DeployResult {
+        val path = if (toast) "/flash/clear" else "/flash/clear?toast=false"
+        val response = httpRequest(method = "POST", path = path)
         return try {
             DeployResult.fromJson(response.body)
         } catch (_: Exception) {
@@ -502,10 +513,11 @@ class PersistentFlashSession @JvmOverloads constructor(
         }
     }
 
-    private fun buildDeployPath(forceStop: Boolean, forceReload: Boolean): String {
-        val query = buildList(2) {
+    private fun buildDeployPath(forceStop: Boolean, forceReload: Boolean, toast: Boolean = true): String {
+        val query = buildList(3) {
             if (forceStop) add("forceStop=true")
             if (forceReload) add("force=true")
+            if (!toast) add("toast=false")
         }.joinToString("&")
         return if (query.isEmpty()) "/flash/deploy" else "/flash/deploy?$query"
     }
@@ -634,6 +646,7 @@ class FlashTransportClient @JvmOverloads constructor(
         forceStop: Boolean = false,
         forceReload: Boolean = false,
         compress: Boolean? = null,
+        toast: Boolean = true,
     ): DeployResult = withSession(device.serial) { session ->
         session.deployDirect(
             device = device,
@@ -642,6 +655,7 @@ class FlashTransportClient @JvmOverloads constructor(
             forceStop = forceStop,
             forceReload = forceReload,
             compress = compress,
+            toast = toast,
         )
     }
 
@@ -665,6 +679,7 @@ class FlashTransportClient @JvmOverloads constructor(
         forceStop: Boolean = false,
         forceReload: Boolean = false,
         compress: Boolean = false,
+        toast: Boolean = true,
     ): DeployResult = withSession(serial) { session ->
         session.deploy(
             manifest = manifest,
@@ -672,6 +687,7 @@ class FlashTransportClient @JvmOverloads constructor(
             forceStop = forceStop,
             forceReload = forceReload,
             compress = compress,
+            toast = toast,
         )
     }
 
@@ -690,6 +706,7 @@ class FlashTransportClient @JvmOverloads constructor(
         forceReload: Boolean = false,
         compress: Boolean = false,
         onDeltaMismatch: ((DeployResult) -> Unit)? = null,
+        toast: Boolean = true,
     ): DeployResult = withSession(serial) { session ->
         session.deployDeltaOrFull(
             manifest = manifest,
@@ -699,6 +716,7 @@ class FlashTransportClient @JvmOverloads constructor(
             forceReload = forceReload,
             compress = compress,
             onDeltaMismatch = onDeltaMismatch,
+            toast = toast,
         )
     }
 
@@ -715,6 +733,7 @@ class FlashTransportClient @JvmOverloads constructor(
         forceReload: Boolean = false,
         compress: Boolean? = null,
         onDeltaMismatch: ((DeployResult) -> Unit)? = null,
+        toast: Boolean = true,
     ): DeployResult = withSession(device.serial) { session ->
         session.deployDeltaOrFull(
             device = device,
@@ -725,11 +744,13 @@ class FlashTransportClient @JvmOverloads constructor(
             forceReload = forceReload,
             compress = compress,
             onDeltaMismatch = onDeltaMismatch,
+            toast = toast,
         )
     }
 
     /** Clears persisted hot-loaded code on the Control Hub and restores base-APK OpModes live. */
-    fun clear(serial: String): DeployResult = withSession(serial) { it.clear() }
+    @JvmOverloads
+    fun clear(serial: String, toast: Boolean = true): DeployResult = withSession(serial) { it.clear(toast) }
 
     /** Inspects live OpMode registration & ClassLoader identity on the Control Hub. */
     @JvmOverloads

@@ -34,7 +34,25 @@ internal interface HotReloadRequestHandler {
         forceReload: Boolean = false,
     ): DeployResult
 
+    fun handleIncomingDeploy(
+        manifest: FlashManifest,
+        dexBytes: ByteArray,
+        forceStop: Boolean,
+        forceReload: Boolean,
+        showToast: Boolean,
+    ): DeployResult = handleIncomingDeploy(
+        manifest = manifest,
+        dexBytes = dexBytes,
+        forceStop = forceStop,
+        forceReload = forceReload,
+    )
+
     fun clearHotLoad(): DeployResult
+
+    fun clearHotLoad(showToast: Boolean): DeployResult = clearHotLoad()
+
+    fun onDeployError(message: String) {}
+
     fun inspectRegisteredOpModeJson(opModeName: String?): String
 }
 
@@ -289,6 +307,7 @@ internal class HotReloadServer(
                                     contentEncoding = contentEncoding,
                                     forceStop = query["forceStop"].equals("true", ignoreCase = true),
                                     forceReload = query["force"].equals("true", ignoreCase = true),
+                                    showToast = parseToastQueryParam(query),
                                 )
                                 keepAlive = keepAlive && outcome.streamCleanForKeepAlive
                                 val code = if (outcome.result.status == DeployStatus.ERROR) 500 else 200
@@ -296,7 +315,7 @@ internal class HotReloadServer(
                             }
                             method == "POST" && path == "/flash/clear" -> {
                                 keepAlive = keepAlive && drainSmallBodyIfPresent(input, contentLength)
-                                val result = handler.clearHotLoad()
+                                val result = handler.clearHotLoad(showToast = parseToastQueryParam(query))
                                 val code = if (result.status == DeployStatus.ERROR) 500 else 200
                                 writeJson(output, code, result.toJson(), keepAlive = keepAlive)
                             }
@@ -357,12 +376,15 @@ internal class HotReloadServer(
         contentEncoding: String?,
         forceStop: Boolean,
         forceReload: Boolean,
+        showToast: Boolean = true,
     ): DeployHandlingOutcome {
         if (contentLength < 0) {
+            val message = "Missing or invalid Content-Length header"
+            runCatching { handler.onDeployError(message) }
             return DeployHandlingOutcome(
                 result = DeployResult(
                     status = DeployStatus.ERROR,
-                    message = "Missing or invalid Content-Length header",
+                    message = message,
                 ),
                 streamCleanForKeepAlive = false,
             )
@@ -371,10 +393,12 @@ internal class HotReloadServer(
             contentEncoding.isNullOrBlank() || contentEncoding.equals("identity", ignoreCase = true) -> false
             contentEncoding.equals("gzip", ignoreCase = true) -> true
             else -> {
+                val message = "Unsupported Content-Encoding: $contentEncoding"
+                runCatching { handler.onDeployError(message) }
                 return DeployHandlingOutcome(
                     result = DeployResult(
                         status = DeployStatus.ERROR,
-                        message = "Unsupported Content-Encoding: $contentEncoding",
+                        message = message,
                     ),
                     streamCleanForKeepAlive = false,
                 )
@@ -388,10 +412,12 @@ internal class HotReloadServer(
                 readRawDeployPayload(input, contentLength)
             }
         } catch (t: Throwable) {
+            val message = t.message ?: t.javaClass.simpleName
+            runCatching { handler.onDeployError(message) }
             return DeployHandlingOutcome(
                 result = DeployResult(
                     status = DeployStatus.ERROR,
-                    message = t.message ?: t.javaClass.simpleName,
+                    message = message,
                     errorDetails = t.stackTraceToString(),
                 ),
                 streamCleanForKeepAlive = false,
@@ -400,6 +426,7 @@ internal class HotReloadServer(
 
         val error = parsed.errorResult
         if (error != null) {
+            runCatching { handler.onDeployError(error.message) }
             return DeployHandlingOutcome(
                 result = error,
                 streamCleanForKeepAlive = parsed.streamCleanForKeepAlive,
@@ -411,6 +438,7 @@ internal class HotReloadServer(
             dexBytes = parsed.dexBytes!!,
             forceStop = forceStop,
             forceReload = forceReload,
+            showToast = showToast,
         )
         return DeployHandlingOutcome(
             result = result,
@@ -658,6 +686,11 @@ internal class HotReloadServer(
             }
         }
         return map
+    }
+
+    private fun parseToastQueryParam(query: Map<String, String>): Boolean {
+        val raw = query["toast"] ?: return true
+        return !raw.equals("false", ignoreCase = true) && raw != "0"
     }
 
     /**

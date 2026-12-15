@@ -1,6 +1,7 @@
 package com.flashftc.runtime.dashboard
 
 import android.content.Context
+import com.flashftc.runtime.ClassScanner
 import com.qualcomm.robotcore.util.RobotLog
 import java.lang.ref.WeakReference
 import java.lang.reflect.Field
@@ -54,6 +55,10 @@ class PedroTunerAdapter internal constructor(
     private val baseSnapshot = ArrayList<Any>()
     private val trackedHotLoadedIds = LinkedHashSet<String>()
     private val trackedHotLoadedRefs = ArrayList<WeakReference<Any>>()
+    private var hasCompletedHotReload: Boolean = false
+    private var lastRefreshedTunerClassNames: List<String> = emptyList()
+    private var lastRefreshedHotReloadPackages: List<String> = emptyList()
+    private val knownProcedureClassNames = LinkedHashSet<String>()
 
     private var baseImageSnapshotCaptured: Boolean = false
     private val baseImageSnapshot = LinkedHashMap<Any, Any>()
@@ -121,6 +126,25 @@ class PedroTunerAdapter internal constructor(
             val evictedProcedures = Collections.newSetFromMap(IdentityHashMap<Any, Boolean>())
 
             synchronized(stateLock) {
+                // Fast 0 ms path: when a delta deploy's bytecode reachability analysis proved zero
+                // Pedro-reachable classes changed (and not --force), verify live tracked entries in
+                // TunerRegistrar.procedures and skip re-loading/re-verifying all Procedure classes!
+                if (canSkipDeltaRefreshLocked(handles, ctx)) {
+                    val activeCount = trackedHotLoadedIds.size.coerceAtLeast(trackedHotLoadedRefs.size)
+                    return DashboardRefreshResult(
+                        adapterName = name,
+                        refreshedCount = 0,
+                        elapsedMs = elapsedMs(t0),
+                        details = "unchanged (delta skipped, $activeCount active)",
+                    )
+                }
+
+                // Pre-define/link known Procedure classes across all CPU cores (initialize = false,
+                // zero <clinit> side effects) before invoking @Tuner factories serially.
+                if (uniqueClasses.isNotEmpty() && knownProcedureClassNames.size >= 2) {
+                    ClassScanner.preloadClasses(ArrayList(knownProcedureClassNames), ctx.classLoader)
+                }
+
                 // 1. Snapshot & evict stale ImageRegistrar entries BEFORE invoking @Tuner factories so any
                 //    images registered by new Procedure constructors are preserved and tracked cleanly.
                 val imageKeysBefore = prepareImagesForHotReloadLocked(handles, normalizedPrefixes)
@@ -135,17 +159,24 @@ class PedroTunerAdapter internal constructor(
                         logWarn("Failed to inspect declared methods of ${clazz.name}", t)
                         continue
                     }
-                    if (methods.size > 1) {
-                        methods.sortBy { it.name }
-                    }
+                    // Filter with isAnnotationPresent() first to avoid allocating ART AnnotationFactory
+                    // dynamic proxies for non-@Tuner helper methods, and sort only @Tuner methods.
+                    val tunerMethods = ArrayList<Method>(4)
                     for (method in methods) {
                         if (method.isSynthetic || method.isBridge) continue
-                        val annotation = try {
-                            method.getAnnotation(handles.tunerAnnotationClass)
+                        val hasTuner = try {
+                            method.isAnnotationPresent(handles.tunerAnnotationClass)
                         } catch (_: Throwable) {
-                            null
-                        } ?: continue
-
+                            false
+                        }
+                        if (hasTuner) {
+                            tunerMethods.add(method)
+                        }
+                    }
+                    if (tunerMethods.size > 1) {
+                        tunerMethods.sortBy { it.name }
+                    }
+                    for (method in tunerMethods) {
                         if (!Modifier.isStatic(method.modifiers)) {
                             skippedInvalid++
                             logWarn("Skipping @Tuner ${clazz.name}.${method.name}: method is not static", null)
@@ -188,9 +219,18 @@ class PedroTunerAdapter internal constructor(
                             continue
                         }
 
-                        val annotationName = try {
-                            (handles.tunerNameMethod.invoke(annotation) as? String).orEmpty()
+                        val annotation = try {
+                            method.getAnnotation(handles.tunerAnnotationClass)
                         } catch (_: Throwable) {
+                            null
+                        }
+                        val annotationName = if (annotation != null) {
+                            try {
+                                (handles.tunerNameMethod.invoke(annotation) as? String).orEmpty()
+                            } catch (_: Throwable) {
+                                ""
+                            }
+                        } else {
                             ""
                         }
                         val procedureName = try {
@@ -300,6 +340,14 @@ class PedroTunerAdapter internal constructor(
                             logWarn("Failed to register Pedro @Tuner '${item.effectiveName}'", cause)
                         }
                     }
+
+                    knownProcedureClassNames.clear()
+                    for (item in pending) {
+                        knownProcedureClassNames.add(item.procedure.javaClass.name)
+                    }
+                    hasCompletedHotReload = true
+                    lastRefreshedTunerClassNames = ArrayList(ctx.manifest.pedroTunerClasses)
+                    lastRefreshedHotReloadPackages = ArrayList(ctx.hotReloadPackages)
                 }
             }
 
@@ -343,7 +391,11 @@ class PedroTunerAdapter internal constructor(
             val evictedProcedures = Collections.newSetFromMap(IdentityHashMap<Any, Boolean>())
 
             synchronized(stateLock) {
-                if (!baseSnapshotCaptured && trackedHotLoadedIds.isEmpty() && trackedHotLoadedRefs.isEmpty()) {
+                if (!baseSnapshotCaptured &&
+                    trackedHotLoadedIds.isEmpty() &&
+                    trackedHotLoadedRefs.isEmpty() &&
+                    !hasCompletedHotReload
+                ) {
                     return
                 }
 
@@ -386,6 +438,11 @@ class PedroTunerAdapter internal constructor(
                     }
                 }
 
+                knownProcedureClassNames.clear()
+                hasCompletedHotReload = false
+                lastRefreshedTunerClassNames = emptyList()
+                lastRefreshedHotReloadPackages = emptyList()
+
                 restoreBaseImagesOnClearLocked(handles, normalizedPrefixes)
             }
 
@@ -394,6 +451,51 @@ class PedroTunerAdapter internal constructor(
             }
         } catch (t: Throwable) {
             logWarn("Unexpected error during Pedro Pathing onClear()", t)
+        }
+    }
+
+    private fun canSkipDeltaRefreshLocked(
+        handles: PedroHandles,
+        ctx: DashboardRefreshContext,
+    ): Boolean {
+        if (!ctx.manifest.isDelta || !ctx.manifest.pedroTunerUnchanged || ctx.forceReload) {
+            return false
+        }
+        if (!baseSnapshotCaptured || !hasCompletedHotReload) {
+            return false
+        }
+        val manifestTuners = ctx.manifest.pedroTunerClasses
+        if (manifestTuners.isEmpty() || manifestTuners != lastRefreshedTunerClassNames) {
+            return false
+        }
+        if (ctx.hotReloadPackages != lastRefreshedHotReloadPackages) {
+            return false
+        }
+        val procedures = getMutableProceduresList(handles) ?: return false
+        synchronized(procedures) {
+            if (trackedHotLoadedIds.isNotEmpty()) {
+                var remaining = trackedHotLoadedIds.size
+                val matched = HashSet<String>(remaining * 2)
+                for (i in procedures.indices) {
+                    val entry = procedures[i] ?: continue
+                    val entryId = readRegisteredId(handles, entry)
+                    if (!entryId.isNullOrEmpty() && entryId in trackedHotLoadedIds && matched.add(entryId)) {
+                        remaining--
+                        if (remaining == 0) return true
+                    }
+                }
+                return false
+            }
+            if (trackedHotLoadedRefs.isNotEmpty()) {
+                var liveRefs = 0
+                for (i in trackedHotLoadedRefs.indices) {
+                    val ref = trackedHotLoadedRefs[i].get() ?: return false
+                    if (!containsByIdentity(procedures, ref)) return false
+                    liveRefs++
+                }
+                return liveRefs > 0
+            }
+            return false
         }
     }
 
