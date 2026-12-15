@@ -1,0 +1,23 @@
+[package]
+name = "flashftc-native"
+version = "0.3.0"
+edition = "2021"
+description = "Zero-startup native Rust CLI and ADB Smart Socket client for FlashFTC"
+license = "MIT"
+
+[lib]
+name = "flashftc_native"
+path = "src/lib.rs"
+
+[[bin]]
+name = "flash"
+path = "src/main.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
