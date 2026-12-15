@@ -2,6 +2,7 @@ package com.flashftc.cli
 
 import com.flashftc.protocol.DeployResult
 import com.flashftc.protocol.DeployStatus
+import com.flashftc.protocol.RuntimeStatus
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertNull
@@ -11,9 +12,10 @@ import org.junit.jupiter.api.Test
 class FlashFtcCliTest {
     @Test
     fun `parseFlags does not swallow positional argument after boolean flag`() {
-        val parsed = parseFlags(listOf("--force", "--compress", "--iterations", "20", "build/payload.dex"))
+        val parsed = parseFlags(listOf("--force", "--compress", "--no-toast", "--iterations", "20", "build/payload.dex"))
         assertEquals("true", parsed.flags["force"])
         assertEquals("true", parsed.flags["compress"])
+        assertEquals("true", parsed.flags["no-toast"])
         assertEquals("20", parsed.flags["iterations"])
         assertEquals(listOf("build/payload.dex"), parsed.positionals)
     }
@@ -80,5 +82,19 @@ class FlashFtcCliTest {
         assertNotNull(line)
         assertTrue(line!!.contains("dash=4ms"))
         assertTrue(line.contains("dash 4ms [Panels(3), Pedro(4), FtcDashboard(2)]"))
+    }
+
+    @Test
+    fun `formatStatusWarningLine formats activeWarning in plain ASCII and omits when clear`() {
+        val withWarning = RuntimeStatus(
+            hotLoaded = true,
+            activeWarning = "FlashFTC hot-load error: Unsupported Content-Encoding: br",
+        )
+        val formatted = formatStatusWarningLine(withWarning)
+        assertEquals("Warning:      FlashFTC hot-load error: Unsupported Content-Encoding: br", formatted)
+        assertTrue(formatted!!.all { it.code in 0x20..0x7E }, "Expected plain ASCII output, got: $formatted")
+
+        assertNull(formatStatusWarningLine(RuntimeStatus(hotLoaded = false, activeWarning = null)))
+        assertNull(formatStatusWarningLine(RuntimeStatus(hotLoaded = false, activeWarning = "   ")))
     }
 }

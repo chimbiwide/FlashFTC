@@ -34,11 +34,19 @@ class DaemonServerIpcTest {
         var activeDepth: Int = 0
         var clearCalls: Int = 0
         var lastForceStop: Boolean = false
+        var lastToast: Boolean = true
+        var baseApkFingerprint: String? = null
 
         override fun resolveDevice(config: ConnectionConfig): AdbDevice = device
 
         override fun getStatus(device: AdbDevice, config: ConnectionConfig): RuntimeStatus =
-            RuntimeStatus(hotLoaded = activeGen != null, generationId = activeGen, sha256 = activeSha, deltaDepth = activeDepth)
+            RuntimeStatus(
+                hotLoaded = activeGen != null,
+                generationId = activeGen,
+                sha256 = activeSha,
+                baseApkFingerprint = baseApkFingerprint,
+                deltaDepth = activeDepth,
+            )
 
         override fun deploy(
             device: AdbDevice,
@@ -50,8 +58,10 @@ class DaemonServerIpcTest {
             forceReload: Boolean,
             compress: Boolean?,
             autoLaunchRobotController: Boolean,
+            toast: Boolean,
         ): TransportDeployOutcome {
             lastForceStop = forceStop
+            lastToast = toast
             activeGen = manifest.generationId
             activeSha = manifest.sha256
             activeDepth = manifest.deltaDepth
@@ -75,8 +85,9 @@ class DaemonServerIpcTest {
             )
         }
 
-        override fun clear(device: AdbDevice, config: ConnectionConfig): DeployResult {
+        override fun clear(device: AdbDevice, config: ConnectionConfig, toast: Boolean): DeployResult {
             clearCalls++
+            lastToast = toast
             activeGen = null
             activeSha = null
             activeDepth = 0
@@ -220,6 +231,8 @@ class DaemonServerIpcTest {
             assertEquals("APPLIED", d1["status"])
             assertEquals(false, d1["isDelta"])
             assertTrue(transport.lastForceStop, "forceStop=false in request must preserve spec forceStopActiveOpMode=true")
+            assertTrue(transport.lastToast, "toast omitted in request must preserve spec notifyDriverStation=true")
+            assertEquals(emptyList<String>(), d1["warnings"])
             assertTrue((d1["dexBytes"] as Number).toInt() > 0)
             assertTrue(d1["deployResult"] is Map<*, *>)
             assertEquals(3L, (d1["dashboardRefreshMs"] as Number).toLong())
@@ -229,19 +242,54 @@ class DaemonServerIpcTest {
             assertEquals(3L, (dr1["dashboardRefreshMs"] as Number).toLong())
             assertEquals(listOf("Panels(2)", "Pedro(4)"), dr1["refreshedDashboards"])
 
-            // Edit AutoDrive.kt body -> IPC delta deploy!
+            // Edit AutoDrive.kt body with explicit toast=false + base-APK manifest drift over IPC!
+            transport.baseApkFingerprint = "ipc-base-fp-1"
+            val manifestFile = File(teamCode, "src/main/AndroidManifest.xml").apply {
+                parentFile.mkdirs()
+                writeText("""<manifest package="org.firstinspires.ftc.teamcode"/>""")
+            }
             ktFile.writeText(
                 """
                 package org.firstinspires.ftc.teamcode
                 class AutoDrive { fun power(): Int = 99 }
                 """.trimIndent()
             )
-            val d2 = sendUnix(sockPath, deployReq).first()
+            val silentDeployReq = MiniJson.encodeObject(
+                linkedMapOf(
+                    "cmd" to "deploy",
+                    "projectDir" to repoRoot.absolutePath,
+                    "specPath" to "",
+                    "mode" to "AUTO",
+                    "serial" to "",
+                    "wifiHost" to "",
+                    "wifiPort" to 0,
+                    "serverPort" to 0,
+                    "forceFull" to false,
+                    "forceStop" to false,
+                    "forceReload" to false,
+                    "compress" to "AUTO",
+                    "toast" to false,
+                )
+            )
+            val d2 = sendUnix(sockPath, silentDeployReq).first()
             assertEquals(true, d2["ok"], "IPC delta deploy failed: $d2")
             assertEquals("APPLIED", d2["status"])
             assertEquals(true, d2["isDelta"])
             assertEquals(1L, (d2["deltaDepth"] as Number).toLong())
             assertEquals("incremental-kt", d2["compileStrategy"])
+            assertFalse(transport.lastToast, "toast=false over IPC must propagate to transport")
+            assertEquals(emptyList<String>(), d2["warnings"])
+
+            // Mutate AndroidManifest.xml -> next IPC deploy returns populated warnings list!
+            manifestFile.writeText("""<manifest package="org.firstinspires.ftc.teamcode"><application/></manifest>""")
+            val d3 = sendUnix(sockPath, deployReq).first()
+            assertEquals(true, d3["ok"], "IPC drift deploy failed: $d3")
+            @Suppress("UNCHECKED_CAST")
+            val warnings = d3["warnings"] as List<String>
+            assertTrue(
+                warnings.any { it.contains("AndroidManifest.xml") },
+                "IPC response must include drift warning, got: $warnings",
+            )
 
             // Status now reports 1 active session with deltaDepth = 1
             val st = sendUnix(sockPath, """{"cmd":"status","projectDir":""}""").first()

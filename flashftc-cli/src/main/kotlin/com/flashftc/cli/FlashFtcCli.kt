@@ -13,6 +13,7 @@ import com.flashftc.protocol.DeployStatus
 import com.flashftc.protocol.DexClassNameReader
 import com.flashftc.protocol.FlashConstants
 import com.flashftc.protocol.FlashManifest
+import com.flashftc.protocol.RuntimeStatus
 import java.io.File
 import java.nio.file.FileSystems
 import java.nio.file.Path
@@ -34,6 +35,7 @@ private val BOOLEAN_FLAGS = setOf(
     "disconnect",
     "bootstrap",
     "no-initial",
+    "no-toast",
     "staged",
     "verbose",
 )
@@ -163,6 +165,7 @@ private fun cmdStatus(parsed: ParsedArgs) {
     if (status.detectedDashboards.isNotEmpty()) {
         println("Dashboards:   ${status.detectedDashboards.joinToString(", ")}")
     }
+    formatStatusWarningLine(status)?.let { println(it) }
     if (status.loadedOpModes.isNotEmpty()) {
         println("Loaded OpModes (${status.loadedOpModes.size}):")
         for (op in status.loadedOpModes) {
@@ -245,6 +248,7 @@ private fun cmdDeploy(parsed: ParsedArgs) {
     val effectiveCompress = compressOverride ?: FlashTransportClient.shouldAutoCompress(target.transport, dexBytes.size)
 
     val t0 = System.nanoTime()
+    val toastEnabled = !parsed.flags.containsKey("no-toast")
     val result = try {
         client.deployDirect(
             device = target,
@@ -253,12 +257,13 @@ private fun cmdDeploy(parsed: ParsedArgs) {
             forceStop = parsed.flags.containsKey("force-stop"),
             forceReload = parsed.flags.containsKey("force"),
             compress = compressOverride,
+            toast = toastEnabled,
         )
     } catch (e: FlashServerUnreachableException) {
         if (parsed.flags.containsKey("staged")) {
             client.pushStaged(target.serial, manifest, dexBytes)
             println(
-                "⚡ FlashFTC Staged Push [${target.displayName}] -> ${manifest.generationId} " +
+                "FlashFTC Staged Push [${target.displayName}] -> ${manifest.generationId} " +
                     "(${String.format(Locale.US, "%.1f", dexBytes.size / 1024.0)} KB)"
             )
             return
@@ -289,6 +294,7 @@ private fun cmdWatch(parsed: ParsedArgs) {
     val debounceMs = (parsed.flags["debounce-ms"]?.toLongOrNull() ?: 80L).coerceAtLeast(10L)
     val forceStop = parsed.flags.containsKey("force-stop")
     val forceReload = parsed.flags.containsKey("force")
+    val toastEnabled = !parsed.flags.containsKey("no-toast")
     val compressOverride = compressionOverrideFrom(parsed)
     val packagesFlag = parsed.flags["packages"]
 
@@ -339,6 +345,7 @@ private fun cmdWatch(parsed: ParsedArgs) {
                 forceStop = forceStop,
                 forceReload = forceReload,
                 compress = compressOverride,
+                toast = toastEnabled,
             )
             val ms = (System.nanoTime() - t0) / 1_000_000L
             if (result.status != DeployStatus.ERROR) {
@@ -347,7 +354,7 @@ private fun cmdWatch(parsed: ParsedArgs) {
             val encodingTag = if (effectiveCompress) "gzip" else "raw"
             val timingSuffix = formatOnHubTimingLine(result, ms)?.let { " | $it" }.orEmpty()
             println(
-                "[${nowStamp()}] ⚡ ${result.status} (${ms}ms, " +
+                "[${nowStamp()}] ${result.status} (${ms}ms, " +
                     "${String.format(Locale.US, "%.1f", dexBytes.size / 1024.0)} KB $encodingTag, " +
                     "sha=${sha.take(8)})$timingSuffix"
             )
@@ -369,7 +376,7 @@ private fun cmdWatch(parsed: ParsedArgs) {
     }
 
     val targetLabel = cachedTarget?.displayName ?: "auto (${config.mode})"
-    println("⚡ FlashFTC Watch active -> $targetLabel (persistent keep-alive)")
+    println("FlashFTC Watch active -> $targetLabel (persistent keep-alive)")
     println("   Watching: ${dexFile.absolutePath} (debounce=${debounceMs}ms, Ctrl+C to stop)")
 
     try {
@@ -493,7 +500,7 @@ private fun cmdBench(parsed: ParsedArgs) {
     val target = manager.resolveTarget(config)
     val client = FlashTransportClient(manager.protocol, config.serverPort)
 
-    println("⚡ FlashFTC Transport Benchmark [${target.displayName}]")
+    println("FlashFTC Transport Benchmark [${target.displayName}]")
     println("   Iterations: $iterations (warmup: $warmup, serverPort: ${config.serverPort})")
     println()
     println(
@@ -626,6 +633,11 @@ internal fun formatLatencyRow(label: String, stats: LatencyStats): String =
         stats.avgMs,
     )
 
+internal fun formatStatusWarningLine(status: RuntimeStatus): String? {
+    val warning = status.activeWarning?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    return "Warning:      $warning"
+}
+
 internal fun formatDashboardRefreshSummary(result: DeployResult): String? {
     if (result.refreshedDashboards.isEmpty() && result.dashboardRefreshMs <= 0L) return null
     return if (result.refreshedDashboards.isNotEmpty()) {
@@ -675,7 +687,7 @@ private fun printDeployResult(
 ) {
     val enc = if (compressed) "gzip" else "raw"
     val kb = String.format(Locale.US, "%.1f", dexSizeBytes / 1024.0)
-    println("⚡ FlashFTC Deploy [${target.displayName}] -> ${result.status} (${roundTripMs}ms, $kb KB $enc)")
+    println("FlashFTC Deploy [${target.displayName}] -> ${result.status} (${roundTripMs}ms, $kb KB $enc)")
     println("   ${result.message}")
     formatOnHubTimingLine(result, roundTripMs)?.let { timing ->
         println("   Timing: $timing")
@@ -689,11 +701,12 @@ private fun cmdClear(parsed: ParsedArgs) {
     val client = FlashTransportClient(manager.protocol, config.serverPort)
 
     client.clearStaged(target.serial)
+    val toastEnabled = !parsed.flags.containsKey("no-toast")
     try {
-        val result = client.clear(target.serial)
-        println("⚡ FlashFTC Clear [${target.displayName}] -> ${result.status}: ${result.message}")
+        val result = client.clear(target.serial, toast = toastEnabled)
+        println("FlashFTC Clear [${target.displayName}] -> ${result.status}: ${result.message}")
     } catch (_: FlashServerUnreachableException) {
-        println("⚡ FlashFTC Clear [${target.displayName}] -> Cleared staged payload (runtime server not running).")
+        println("FlashFTC Clear [${target.displayName}] -> Cleared staged payload (runtime server not running).")
     }
 }
 
@@ -738,6 +751,7 @@ private fun printUsage() {
           --compress / --no-compress  Override payload gzip (default: auto gzip on Wi-Fi > 4KB, raw on USB)
           --force-stop                Force-stop active OpMode instead of queuing
           --force                     Force reload even if SHA-256 is unchanged
+          --no-toast                  Suppress Driver Station toast notification
           --staged                    Fall back to ADB sync staged push if runtime server is offline
           --debounce-ms <ms>          Watch debounce window in milliseconds (default: 80)
           --iterations <N>            Benchmark iterations (default: 10, warmup: --warmup 2)

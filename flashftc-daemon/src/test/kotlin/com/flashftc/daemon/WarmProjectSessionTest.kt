@@ -43,7 +43,12 @@ class WarmProjectSessionTest {
         var activeSha256: String? = null
         var activeDeltaDepth: Int = 0
         var activeOpModes: List<OpModeInfo> = emptyList()
+        var baseApkFingerprint: String? = null
+        var activeWarning: String? = null
+        var statusCallCount: Int = 0
+        var lastToast: Boolean = true
         var failNextTransfer: Boolean = false
+        var returnErrorNextDeploy: Boolean = false
         var simulateClearBeforeNext: Boolean = false
         var nextDashboardRefreshMs: Long = 0L
         var nextRefreshedDashboards: List<String> = emptyList()
@@ -51,12 +56,15 @@ class WarmProjectSessionTest {
         override fun resolveDevice(config: ConnectionConfig): AdbDevice = device
 
         override fun getStatus(device: AdbDevice, config: ConnectionConfig): RuntimeStatus {
+            statusCallCount++
             return RuntimeStatus(
                 hotLoaded = activeGenId != null,
                 generationId = activeGenId,
                 sha256 = activeSha256,
+                baseApkFingerprint = baseApkFingerprint,
                 loadedOpModes = activeOpModes,
                 deltaDepth = activeDeltaDepth,
+                activeWarning = activeWarning,
             )
         }
 
@@ -70,10 +78,27 @@ class WarmProjectSessionTest {
             forceReload: Boolean,
             compress: Boolean?,
             autoLaunchRobotController: Boolean,
+            toast: Boolean,
         ): TransportDeployOutcome {
+            lastToast = toast
             if (failNextTransfer) {
                 failNextTransfer = false
                 throw RuntimeException("Simulated USB disconnect")
+            }
+            if (returnErrorNextDeploy) {
+                returnErrorNextDeploy = false
+                activeWarning = "FlashFTC hot-load error: Simulated hub error"
+                return TransportDeployOutcome(
+                    result = DeployResult(
+                        status = DeployStatus.ERROR,
+                        message = "Simulated hub error",
+                    ),
+                    appliedManifest = manifest,
+                    wireDexBytes = dexBytes.size,
+                    usedDelta = manifest.isDelta,
+                    deltaFallback = false,
+                    usedGzip = compress == true,
+                )
             }
             if (simulateClearBeforeNext) {
                 simulateClearBeforeNext = false
@@ -108,6 +133,7 @@ class WarmProjectSessionTest {
             activeGenId = appliedManifest.generationId
             activeSha256 = appliedManifest.sha256
             activeDeltaDepth = appliedManifest.deltaDepth
+            activeWarning = null
             activeOpModes = appliedManifest.opModeClasses.map { cls ->
                 OpModeInfo(
                     name = cls.substringAfterLast('.'),
@@ -138,10 +164,12 @@ class WarmProjectSessionTest {
             )
         }
 
-        override fun clear(device: AdbDevice, config: ConnectionConfig): DeployResult {
+        override fun clear(device: AdbDevice, config: ConnectionConfig, toast: Boolean): DeployResult {
+            lastToast = toast
             activeGenId = null
             activeSha256 = null
             activeDeltaDepth = 0
+            activeWarning = null
             activeOpModes = emptyList()
             return DeployResult(status = DeployStatus.CLEARED, message = "Cleared")
         }
@@ -252,7 +280,9 @@ class WarmProjectSessionTest {
 
         val srcRoot = File(teamCode, "src/main/java")
         val specFile = writeSpec(teamCode, stubs, listOf(srcRoot), listOf(srcRoot))
-        val transport = FakeHubTransport()
+        val transport = FakeHubTransport().apply {
+            baseApkFingerprint = "base-apk-fp-v1"
+        }
         val session = WarmProjectSession(specFile, kotlinCompiler, javaCompiler, dexEngine, transport)
 
         // 1. Initial full deploy
@@ -468,7 +498,9 @@ class WarmProjectSessionTest {
 
         val srcRoot = File(teamCode, "src/main/java")
         val specFile = writeSpec(teamCode, stubs, listOf(srcRoot), listOf(srcRoot))
-        val transport = FakeHubTransport()
+        val transport = FakeHubTransport().apply {
+            baseApkFingerprint = "base-apk-fp-v1"
+        }
         val session = WarmProjectSession(specFile, kotlinCompiler, javaCompiler, dexEngine, transport)
 
         val daemonKtClasses = File(teamCode, "build/intermediates/flashftc/daemon-work/kotlin-classes")
@@ -649,7 +681,9 @@ class WarmProjectSessionTest {
 
         val srcRoot = File(teamCode, "src/main/java")
         val specFile = writeSpec(teamCode, stubs, listOf(srcRoot), listOf(srcRoot))
-        val transport = FakeHubTransport()
+        val transport = FakeHubTransport().apply {
+            baseApkFingerprint = "base-apk-fp-v1"
+        }
         val session = WarmProjectSession(specFile, kotlinCompiler, javaCompiler, dexEngine, transport)
 
         assertTrue(session.deploy(DeployRequestOptions()).ok)
@@ -1070,5 +1104,671 @@ class WarmProjectSessionTest {
         assertEquals(listOf("org.firstinspires.ftc.teamcode.DriveConfig"), m5.ftcDashboardConfigClasses)
         assertEquals(listOf("org.firstinspires.ftc.teamcode.PanelsSettings"), m5.panelsConfigClasses)
         assertEquals(listOf("org.firstinspires.ftc.teamcode.PedroTuning"), m5.pedroTunerClasses)
+    }
+
+    @Test
+    fun `detects base-APK drift on Pinned class, AndroidManifest, res, and build file edits and clears automatically on new baseApkFingerprint`(
+        @TempDir tmp: File,
+    ) {
+        val stubs = createFtcStubsJar(tmp)
+        val pinnedAnnotationSrc = File(tmp, "pinned-stub/src/com/flashftc/annotations/Pinned.java").apply {
+            parentFile.mkdirs()
+            writeText(
+                """
+                package com.flashftc.annotations;
+                import java.lang.annotation.*;
+                @Retention(RetentionPolicy.CLASS)
+                @Target(ElementType.TYPE)
+                public @interface Pinned { boolean includeSubclasses() default true; }
+                """.trimIndent()
+            )
+        }
+        val tmpSpec = ProjectSpec(
+            rootProjectDir = tmp.absolutePath,
+            projectDir = tmp.absolutePath,
+            kotlinClassesDir = "",
+            javaClassesDir = "",
+            dexCacheDir = "",
+            payloadDir = "",
+        )
+        assertTrue(javaCompiler.compile(listOf(pinnedAnnotationSrc), stubs, emptyList(), tmpSpec).success)
+
+        val teamCode = File(tmp, "TeamCode")
+        val srcRoot = File(teamCode, "src/main/java")
+        val pkgDir = File(srcRoot, "org/firstinspires/ftc/teamcode").apply { mkdirs() }
+
+        val opFile = File(pkgDir, "MainTeleOp.kt").apply {
+            writeText(
+                """
+                package org.firstinspires.ftc.teamcode
+                import com.qualcomm.robotcore.eventloop.opmode.TeleOp
+                @TeleOp(name = "Main")
+                class MainTeleOp { fun speed(): Double = 0.5 }
+                """.trimIndent()
+            )
+        }
+        File(pkgDir, "DriveHelper.kt").apply {
+            writeText(
+                """
+                package org.firstinspires.ftc.teamcode
+                class DriveHelper { fun scale(): Double = 1.0 }
+                """.trimIndent()
+            )
+        }
+        val pinnedFile = File(pkgDir, "PoseStorage.kt").apply {
+            writeText(
+                """
+                package org.firstinspires.ftc.teamcode
+                import com.flashftc.annotations.Pinned
+                @Pinned
+                object PoseStorage { var heading: Double = 0.0 }
+                """.trimIndent()
+            )
+        }
+        val manifestFile = File(teamCode, "src/main/AndroidManifest.xml").apply {
+            parentFile.mkdirs()
+            writeText("""<manifest package="org.firstinspires.ftc.teamcode"/>""")
+        }
+        val resFile = File(teamCode, "src/main/res/raw/readme.md").apply {
+            parentFile.mkdirs()
+            writeText("v1")
+        }
+        val buildGradle = File(teamCode, "build.gradle").apply {
+            writeText("dependencies { implementation 'a:b:1.0' }")
+        }
+
+        val specFile = writeSpec(teamCode, stubs, listOf(srcRoot), listOf(srcRoot))
+        val transport = FakeHubTransport().apply {
+            baseApkFingerprint = "base-apk-fp-v1"
+        }
+        val session = WarmProjectSession(specFile, kotlinCompiler, javaCompiler, dexEngine, transport)
+
+        // 1. Initial deploy records baseline for base-apk-fp-v1 with zero warnings
+        val r1 = session.deploy(DeployRequestOptions())
+        assertTrue(r1.ok, r1.errorDetails)
+        assertTrue(r1.warnings.isEmpty(), "Baseline deploy should emit no warnings: ${r1.warnings}")
+        val baselineFile = File(teamCode, "build/intermediates/flashftc/base-apk-baseline.json")
+        assertTrue(baselineFile.isFile, "Baseline JSON should be persisted")
+        val statusCallsAfterInit = transport.statusCallCount
+
+        // 2. Normal hot-reloadable edit emits 0 warnings AND makes 0 extra getStatus() RPCs!
+        opFile.writeText(
+            """
+            package org.firstinspires.ftc.teamcode
+            import com.qualcomm.robotcore.eventloop.opmode.TeleOp
+            @TeleOp(name = "Main")
+            class MainTeleOp { fun speed(): Double = 0.75 }
+            """.trimIndent()
+        )
+        val rNormal = session.deploy(DeployRequestOptions())
+        assertTrue(rNormal.ok, rNormal.errorDetails)
+        assertTrue(rNormal.isDelta)
+        assertTrue(rNormal.warnings.isEmpty(), "Clean delta edit should emit no drift warnings")
+        assertEquals(statusCallsAfterInit, transport.statusCallCount, "Clean delta deploy must add 0 status RPCs")
+
+        // 3. Edit @Pinned class PoseStorage.kt -> fires warning naming PoseStorage (even via UNCHANGED shortcut!)
+        pinnedFile.writeText(
+            """
+            package org.firstinspires.ftc.teamcode
+            import com.flashftc.annotations.Pinned
+            @Pinned
+            object PoseStorage { var heading: Double = 90.0 }
+            """.trimIndent()
+        )
+        val rPinned = session.deploy(DeployRequestOptions())
+        assertTrue(rPinned.ok, rPinned.errorDetails)
+        assertTrue(
+            rPinned.warnings.any { it.contains("PoseStorage") },
+            "Expected @Pinned drift warning naming PoseStorage, got: ${rPinned.warnings}",
+        )
+
+        // 4. Touch res/raw/readme.md, AndroidManifest.xml, and build.gradle -> all 4 drift reasons surface!
+        resFile.writeText("v2-changed")
+        manifestFile.writeText("""<manifest package="org.firstinspires.ftc.teamcode"><uses-permission android:name="android.permission.CAMERA"/></manifest>""")
+        buildGradle.writeText("dependencies { implementation 'a:b:2.0' }")
+        val rAllDrift = session.deploy(DeployRequestOptions())
+        assertTrue(rAllDrift.ok, rAllDrift.errorDetails)
+        assertTrue(rAllDrift.warnings.any { it.contains("PoseStorage") }, "Missing pinned warning: ${rAllDrift.warnings}")
+        assertTrue(rAllDrift.warnings.any { it.contains("AndroidManifest.xml") }, "Missing manifest warning: ${rAllDrift.warnings}")
+        assertTrue(rAllDrift.warnings.any { it.contains("readme.md") }, "Missing res warning: ${rAllDrift.warnings}")
+        assertTrue(rAllDrift.warnings.any { it.contains("build.gradle") }, "Missing build script warning: ${rAllDrift.warnings}")
+
+        // 5. Revert res/manifest/build.gradle and PoseStorage -> warnings disappear automatically!
+        resFile.writeText("v1")
+        manifestFile.writeText("""<manifest package="org.firstinspires.ftc.teamcode"/>""")
+        buildGradle.writeText("dependencies { implementation 'a:b:1.0' }")
+        pinnedFile.writeText(
+            """
+            package org.firstinspires.ftc.teamcode
+            import com.flashftc.annotations.Pinned
+            @Pinned
+            object PoseStorage { var heading: Double = 0.0 }
+            """.trimIndent()
+        )
+        val rReverted = session.deploy(DeployRequestOptions())
+        assertTrue(rReverted.ok, rReverted.errorDetails)
+        assertTrue(rReverted.warnings.isEmpty(), "Reverting edits should clear all warnings: ${rReverted.warnings}")
+
+        // 6. Edit res/raw/readme.md again -> warning fires; then hub baseApkFingerprint advances -> warning clears!
+        resFile.writeText("v3-installed-in-new-apk")
+        val rBeforeInstall = session.deploy(DeployRequestOptions())
+        assertTrue(rBeforeInstall.warnings.any { it.contains("readme.md") })
+
+        transport.baseApkFingerprint = "base-apk-fp-v2"
+        val rAfterInstall = session.deploy(DeployRequestOptions())
+        assertTrue(rAfterInstall.ok, rAfterInstall.errorDetails)
+        assertTrue(
+            rAfterInstall.warnings.isEmpty(),
+            "New baseApkFingerprint must update baseline and clear warnings: ${rAfterInstall.warnings}",
+        )
+        val updatedBaseline = BaseApkDriftChecker.readBaseline(baselineFile)
+        assertEquals("base-apk-fp-v2", updatedBaseline?.baseApkFingerprint)
+
+        // 7. Verify toast flag propagation (default true, explicit false override)
+        opFile.writeText(
+            """
+            package org.firstinspires.ftc.teamcode
+            import com.qualcomm.robotcore.eventloop.opmode.TeleOp
+            @TeleOp(name = "Main")
+            class MainTeleOp { fun speed(): Double = 0.9 }
+            """.trimIndent()
+        )
+        val rSilent = session.deploy(DeployRequestOptions(toast = false))
+        assertTrue(rSilent.ok)
+        assertFalse(transport.lastToast, "Explicit toast=false must propagate to transport")
+
+        // 8. Regression: fp_v2 -> installDebug (fp_v3, no source drift) -> full deploy (--full) ->
+        //    subsequent @Pinned edit MUST emit drift warning (not get swallowed by stale cachedFp!)
+        transport.baseApkFingerprint = "base-apk-fp-v3"
+        val rFullAfterInstall = session.deploy(DeployRequestOptions(forceFull = true))
+        assertTrue(rFullAfterInstall.ok, rFullAfterInstall.errorDetails)
+        assertFalse(rFullAfterInstall.isDelta)
+        assertTrue(rFullAfterInstall.warnings.isEmpty(), "Full deploy on new APK must sync baseline cleanly")
+        assertEquals("base-apk-fp-v3", BaseApkDriftChecker.readBaseline(baselineFile)?.baseApkFingerprint)
+
+        pinnedFile.writeText(
+            """
+            package org.firstinspires.ftc.teamcode
+            import com.flashftc.annotations.Pinned
+            @Pinned
+            object PoseStorage { var heading: Double = 270.0 }
+            """.trimIndent()
+        )
+        val rPinnedAfterFull = session.deploy(DeployRequestOptions())
+        assertTrue(rPinnedAfterFull.ok, rPinnedAfterFull.errorDetails)
+        assertTrue(
+            rPinnedAfterFull.warnings.any { it.contains("PoseStorage") },
+            "Expected @Pinned drift warning after --full synced fp_v3, got: ${rPinnedAfterFull.warnings}",
+        )
+    }
+
+    @Test
+    fun `UNCHANGED shortcut bypasses silent skip when hub has activeWarning or after failed hub deploy`(
+        @TempDir tmp: File,
+    ) {
+        val stubs = createFtcStubsJar(tmp)
+        val teamCode = File(tmp, "TeamCode")
+        val srcRoot = File(teamCode, "src/main/java")
+        val pkgDir = File(srcRoot, "org/firstinspires/ftc/teamcode").apply { mkdirs() }
+
+        val opV1 = """
+            package org.firstinspires.ftc.teamcode
+            import com.qualcomm.robotcore.eventloop.opmode.TeleOp
+            @TeleOp(name = "Banner Test")
+            class BannerOp { fun v(): Int = 1 }
+        """.trimIndent()
+        val opV2 = """
+            package org.firstinspires.ftc.teamcode
+            import com.qualcomm.robotcore.eventloop.opmode.TeleOp
+            @TeleOp(name = "Banner Test")
+            class BannerOp { fun v(): Int = 2 }
+        """.trimIndent()
+        val opFile = File(pkgDir, "BannerOp.kt").apply { writeText(opV1) }
+
+        val specFile = writeSpec(teamCode, stubs, listOf(srcRoot), listOf(srcRoot))
+        val transport = FakeHubTransport().apply {
+            baseApkFingerprint = "base-apk-fp-v1"
+        }
+        val session = WarmProjectSession(specFile, kotlinCompiler, javaCompiler, dexEngine, transport)
+
+        // 1. Initial deploy succeeds
+        val rInit = session.deploy(DeployRequestOptions())
+        assertTrue(rInit.ok, rInit.errorDetails)
+        assertEquals(1, transport.received.size)
+
+        // 2. Healthy no-op deploy takes the fast UNCHANGED path (0 deploys sent, 1 status check)
+        val statusCallsBefore = transport.statusCallCount
+        val rFastUnchanged = session.deploy(DeployRequestOptions())
+        assertTrue(rFastUnchanged.ok)
+        assertEquals("UNCHANGED", rFastUnchanged.status)
+        assertEquals(0, rFastUnchanged.dexBytes)
+        assertEquals(1, transport.received.size)
+        assertEquals(statusCallsBefore + 1, transport.statusCallCount)
+
+        // 3. External malformed deploy sets activeWarning on the hub without changing active generation
+        transport.activeWarning = "FlashFTC hot-load error: Unsupported Content-Encoding: br"
+        val rRecoverExternalWarning = session.deploy(DeployRequestOptions())
+        assertTrue(rRecoverExternalWarning.ok, rRecoverExternalWarning.errorDetails)
+        assertEquals(2, transport.received.size, "Must contact hub to clear stuck external activeWarning")
+        assertNull(transport.activeWarning, "Hub warning banner must be cleared after recovery deploy")
+
+        // 4. Subsequent no-op deploy returns immediately to the 0-overhead UNCHANGED fast path
+        val rUnchangedAgain = session.deploy(DeployRequestOptions())
+        assertTrue(rUnchangedAgain.ok)
+        assertEquals("UNCHANGED", rUnchangedAgain.status)
+        assertEquals(0, rUnchangedAgain.dexBytes)
+        assertEquals(2, transport.received.size)
+
+        // 5. Previous deploy fails during transfer (e.g., transport exception), then user reverts edit back to v1!
+        //    Even with activeWarning=null (e.g., older hub), lastHubDeployFailed MUST prevent silent UNCHANGED!
+        transport.failNextTransfer = true
+        opFile.writeText(opV2)
+        val rFailTransfer = session.deploy(DeployRequestOptions())
+        assertFalse(rFailTransfer.ok)
+        assertEquals("DEPLOY_ERROR", rFailTransfer.errorCode)
+        assertEquals(2, transport.received.size)
+
+        // Revert file to v1 so currentClassHashes matches existingTip.classHashes exactly
+        opFile.writeText(opV1)
+        val rAfterRevert = session.deploy(DeployRequestOptions())
+        assertTrue(rAfterRevert.ok, rAfterRevert.errorDetails)
+        assertEquals(3, transport.received.size, "Must not silently short-circuit UNCHANGED after failed hub deploy")
+
+        // 6. After recovery succeeds, no-op deploy returns cleanly to fast UNCHANGED
+        val rHealthyAgain = session.deploy(DeployRequestOptions())
+        assertTrue(rHealthyAgain.ok)
+        assertEquals("UNCHANGED", rHealthyAgain.status)
+        assertEquals(0, rHealthyAgain.dexBytes)
+        assertEquals(3, transport.received.size)
+
+        // 7. Hub returns DeployStatus.ERROR -> next deploy must recover cleanly without silent UNCHANGED
+        transport.returnErrorNextDeploy = true
+        opFile.writeText(opV2)
+        val rHubErr = session.deploy(DeployRequestOptions())
+        assertFalse(rHubErr.ok)
+        assertNotNull(transport.activeWarning)
+
+        val rHubRecovered = session.deploy(DeployRequestOptions())
+        assertTrue(rHubRecovered.ok, rHubRecovered.errorDetails)
+        assertNull(transport.activeWarning)
+        assertEquals(4, transport.received.size)
+    }
+
+    @Test
+    fun `PedroReachabilityAnalyzer marks pedroTunerUnchanged soundly across edits, helpers, subtypes, reflection, configs, and shared mutable statics`(
+        @TempDir tmp: File,
+    ) {
+        val stubsSrc = File(tmp, "pedro-reach-stubs/src")
+        val stubFiles = listOf(
+            File(stubsSrc, "com/qualcomm/robotcore/eventloop/opmode/TeleOp.java") to """
+                package com.qualcomm.robotcore.eventloop.opmode;
+                import java.lang.annotation.*;
+                @Retention(RetentionPolicy.RUNTIME)
+                public @interface TeleOp { String name() default ""; }
+            """.trimIndent(),
+            File(stubsSrc, "com/pedropathing/tuning/autotune/Tuner.java") to """
+                package com.pedropathing.tuning.autotune;
+                import java.lang.annotation.*;
+                @Retention(RetentionPolicy.RUNTIME)
+                @Target(ElementType.METHOD)
+                public @interface Tuner { String name() default ""; }
+            """.trimIndent(),
+            File(stubsSrc, "com/pedropathing/tuning/autotune/Procedure.java") to """
+                package com.pedropathing.tuning.autotune;
+                public abstract class Procedure {
+                    public final String name;
+                    public final String description;
+                    public Procedure(String name, String description) { this.name = name; this.description = description; }
+                    public abstract void run();
+                }
+            """.trimIndent(),
+            File(stubsSrc, "com/bylazar/configurables/annotations/Configurable.java") to """
+                package com.bylazar.configurables.annotations;
+                import java.lang.annotation.*;
+                @Retention(RetentionPolicy.RUNTIME)
+                @Target(ElementType.TYPE)
+                public @interface Configurable {}
+            """.trimIndent(),
+            File(stubsSrc, "com/acmerobotics/dashboard/config/Config.java") to """
+                package com.acmerobotics.dashboard.config;
+                import java.lang.annotation.*;
+                @Retention(RetentionPolicy.RUNTIME)
+                @Target(ElementType.TYPE)
+                public @interface Config { String value() default ""; }
+            """.trimIndent(),
+        ).map { (f, text) -> f.parentFile.mkdirs(); f.writeText(text); f }
+
+        val stubsOut = File(tmp, "pedro-reach-stubs/classes")
+        val tmpSpec = ProjectSpec(
+            rootProjectDir = tmp.absolutePath,
+            projectDir = tmp.absolutePath,
+            kotlinClassesDir = "",
+            javaClassesDir = "",
+            dexCacheDir = "",
+            payloadDir = "",
+        )
+        assertTrue(javaCompiler.compile(stubFiles, stubsOut, emptyList(), tmpSpec).success)
+
+        val teamCode = File(tmp, "TeamCode")
+        val srcRoot = File(teamCode, "src/main/java")
+        val pkgDir = File(srcRoot, "org/firstinspires/ftc/teamcode").apply { mkdirs() }
+        val pedroDir = File(pkgDir, "pedro").apply { mkdirs() }
+
+        val constantsFile = File(pedroDir, "Constants.java").apply {
+            writeText(
+                """
+                package org.firstinspires.ftc.teamcode.pedro;
+                public class Constants {
+                    public static double GAIN = 1.0;
+                    public static double getGain() { return GAIN; }
+                }
+                """.trimIndent()
+            )
+        }
+        File(pedroDir, "DriveSpec.java").apply {
+            writeText(
+                """
+                package org.firstinspires.ftc.teamcode.pedro;
+                public interface DriveSpec {
+                    double scale();
+                }
+                """.trimIndent()
+            )
+        }
+        val driveSpecImplFile = File(pedroDir, "MecanumDriveSpec.java").apply {
+            writeText(
+                """
+                package org.firstinspires.ftc.teamcode.pedro;
+                public class MecanumDriveSpec implements DriveSpec {
+                    @Override public double scale() { return 1.0; }
+                }
+                """.trimIndent()
+            )
+        }
+        val tunerHelperFile = File(pedroDir, "TunerHelper.java").apply {
+            writeText(
+                """
+                package org.firstinspires.ftc.teamcode.pedro;
+                public class TunerHelper {
+                    private static double lastRunVal = 0.0;
+                    public static double compute(DriveSpec spec) {
+                        lastRunVal = spec.scale() * Constants.GAIN;
+                        return lastRunVal;
+                    }
+                }
+                """.trimIndent()
+            )
+        }
+        val mecanumProcFile = File(pedroDir, "MecanumTuner.java").apply {
+            writeText(
+                """
+                package org.firstinspires.ftc.teamcode.pedro;
+                import com.pedropathing.tuning.autotune.Procedure;
+                public class MecanumTuner extends Procedure {
+                    public MecanumTuner() { super("Mecanum", "v1"); }
+                    @Override public void run() { TunerHelper.compute(new MecanumDriveSpec()); }
+                }
+                """.trimIndent()
+            )
+        }
+        val tuningFile = File(pedroDir, "Tuning.java").apply {
+            writeText(
+                """
+                package org.firstinspires.ftc.teamcode.pedro;
+                import com.pedropathing.tuning.autotune.Procedure;
+                import com.pedropathing.tuning.autotune.Tuner;
+                public class Tuning {
+                    @Tuner
+                    public static Procedure mecanum() { return new MecanumTuner(); }
+                }
+                """.trimIndent()
+            )
+        }
+        val teleOpFile = File(pkgDir, "TestTele.kt").apply {
+            writeText(
+                """
+                package org.firstinspires.ftc.teamcode
+                import com.qualcomm.robotcore.eventloop.opmode.TeleOp
+                import org.firstinspires.ftc.teamcode.pedro.Constants
+                @TeleOp(name = "Test Tele")
+                class TestTele {
+                    fun label(): String = "v1-" + Constants.getGain()
+                }
+                """.trimIndent()
+            )
+        }
+
+        val specFile = writeSpec(teamCode, stubsOut, listOf(srcRoot), listOf(srcRoot))
+        val transport = FakeHubTransport()
+        val session = WarmProjectSession(specFile, kotlinCompiler, javaCompiler, dexEngine, transport)
+
+        // 1. Initial full deploy -> pedroTunerUnchanged must be false
+        val r1 = session.deploy(DeployRequestOptions())
+        assertTrue(r1.ok, r1.errorDetails)
+        assertFalse(r1.isDelta)
+        assertFalse(transport.received.last().manifest.pedroTunerUnchanged)
+
+        // 2. Edit unrelated TestTele.kt -> delta deploy MUST set pedroTunerUnchanged=true
+        //    (even though TestTele reads Constants.getGain() and TunerHelper has private Pedro-only PUTSTATIC!)
+        teleOpFile.writeText(
+            """
+            package org.firstinspires.ftc.teamcode
+            import com.qualcomm.robotcore.eventloop.opmode.TeleOp
+            import org.firstinspires.ftc.teamcode.pedro.Constants
+            @TeleOp(name = "Test Tele")
+            class TestTele {
+                fun label(): String = "v2-" + Constants.getGain()
+            }
+            """.trimIndent()
+        )
+        val rTele = session.deploy(DeployRequestOptions())
+        assertTrue(rTele.ok, rTele.errorDetails)
+        assertTrue(rTele.isDelta)
+        assertTrue(
+            transport.received.last().manifest.pedroTunerUnchanged,
+            "Pure TeleOp edit with zero Pedro-reachable changes must set pedroTunerUnchanged=true",
+        )
+
+        // 3. Edit TestTele.kt with --force -> MUST set pedroTunerUnchanged=false
+        teleOpFile.writeText(
+            """
+            package org.firstinspires.ftc.teamcode
+            import com.qualcomm.robotcore.eventloop.opmode.TeleOp
+            import org.firstinspires.ftc.teamcode.pedro.Constants
+            @TeleOp(name = "Test Tele")
+            class TestTele {
+                fun label(): String = "v3-" + Constants.getGain()
+            }
+            """.trimIndent()
+        )
+        val rForce = session.deploy(DeployRequestOptions(forceReload = true))
+        assertTrue(rForce.ok, rForce.errorDetails)
+        assertFalse(transport.received.last().manifest.pedroTunerUnchanged, "--force must not skip Pedro")
+
+        // 4. Edit Constants.java (referenced transitively by Tuning -> MecanumTuner -> TunerHelper -> Constants) -> MUST refresh!
+        constantsFile.writeText(
+            """
+            package org.firstinspires.ftc.teamcode.pedro;
+            public class Constants {
+                public static double GAIN = 2.5;
+                public static double getGain() { return GAIN; }
+            }
+            """.trimIndent()
+        )
+        val rConst = session.deploy(DeployRequestOptions())
+        assertTrue(rConst.ok, rConst.errorDetails)
+        assertTrue(rConst.isDelta)
+        assertFalse(transport.received.last().manifest.pedroTunerUnchanged, "Constants edit must refresh Pedro")
+
+        // 5. Edit MecanumTuner.java -> MUST refresh!
+        mecanumProcFile.writeText(
+            """
+            package org.firstinspires.ftc.teamcode.pedro;
+            import com.pedropathing.tuning.autotune.Procedure;
+            public class MecanumTuner extends Procedure {
+                public MecanumTuner() { super("Mecanum", "v2"); }
+                @Override public void run() { TunerHelper.compute(new MecanumDriveSpec()); }
+            }
+            """.trimIndent()
+        )
+        val rProc = session.deploy(DeployRequestOptions())
+        assertTrue(rProc.ok, rProc.errorDetails)
+        assertFalse(transport.received.last().manifest.pedroTunerUnchanged, "Procedure edit must refresh Pedro")
+
+        // 6. Edit transitive helper TunerHelper.java -> MUST refresh!
+        tunerHelperFile.writeText(
+            """
+            package org.firstinspires.ftc.teamcode.pedro;
+            public class TunerHelper {
+                private static double lastRunVal = 0.0;
+                public static double compute(DriveSpec spec) {
+                    lastRunVal = spec.scale() * Constants.GAIN * 2.0;
+                    return lastRunVal;
+                }
+            }
+            """.trimIndent()
+        )
+        val rHelper = session.deploy(DeployRequestOptions())
+        assertTrue(rHelper.ok, rHelper.errorDetails)
+        assertFalse(transport.received.last().manifest.pedroTunerUnchanged, "Transitive helper edit must refresh Pedro")
+
+        // 7. Edit MecanumDriveSpec.java (subtype of DriveSpec interface used by TunerHelper) -> MUST refresh!
+        driveSpecImplFile.writeText(
+            """
+            package org.firstinspires.ftc.teamcode.pedro;
+            public class MecanumDriveSpec implements DriveSpec {
+                @Override public double scale() { return 3.0; }
+            }
+            """.trimIndent()
+        )
+        val rSub = session.deploy(DeployRequestOptions())
+        assertTrue(rSub.ok, rSub.errorDetails)
+        assertFalse(transport.received.last().manifest.pedroTunerUnchanged, "Subtype edit must refresh Pedro")
+
+        // 8. Edit Tuning.java itself -> MUST refresh!
+        tuningFile.writeText(
+            """
+            package org.firstinspires.ftc.teamcode.pedro;
+            import com.pedropathing.tuning.autotune.Procedure;
+            import com.pedropathing.tuning.autotune.Tuner;
+            public class Tuning {
+                @Tuner(name = "Mecanum Renamed")
+                public static Procedure mecanum() { return new MecanumTuner(); }
+            }
+            """.trimIndent()
+        )
+        val rTuning = session.deploy(DeployRequestOptions())
+        assertTrue(rTuning.ok, rTuning.errorDetails)
+        assertFalse(transport.received.last().manifest.pedroTunerUnchanged, "@Tuner class edit must refresh Pedro")
+
+        // 9. Add dynamic Class.forName in TunerHelper -> even pure TeleOp edit MUST refresh (fail-safe)!
+        tunerHelperFile.writeText(
+            """
+            package org.firstinspires.ftc.teamcode.pedro;
+            public class TunerHelper {
+                public static double compute(DriveSpec spec) {
+                    try { Class.forName("org.firstinspires.ftc.teamcode.TestTele"); } catch (Exception ignored) {}
+                    return spec.scale() * Constants.GAIN;
+                }
+            }
+            """.trimIndent()
+        )
+        assertTrue(session.deploy(DeployRequestOptions()).ok)
+        teleOpFile.writeText(
+            """
+            package org.firstinspires.ftc.teamcode
+            import com.qualcomm.robotcore.eventloop.opmode.TeleOp
+            import org.firstinspires.ftc.teamcode.pedro.Constants
+            @TeleOp(name = "Test Tele")
+            class TestTele {
+                fun label(): String = "v4-" + Constants.getGain()
+            }
+            """.trimIndent()
+        )
+        val rAfterDyn = session.deploy(DeployRequestOptions())
+        assertTrue(rAfterDyn.ok, rAfterDyn.errorDetails)
+        assertFalse(
+            transport.received.last().manifest.pedroTunerUnchanged,
+            "Dynamic Class.forName inside Pedro closure must conservatively force Pedro refresh",
+        )
+
+        // Restore clean TunerHelper and add @Configurable to Constants -> pure TeleOp edit MUST refresh!
+        tunerHelperFile.writeText(
+            """
+            package org.firstinspires.ftc.teamcode.pedro;
+            public class TunerHelper {
+                public static double compute(DriveSpec spec) { return spec.scale() * Constants.GAIN; }
+            }
+            """.trimIndent()
+        )
+        constantsFile.writeText(
+            """
+            package org.firstinspires.ftc.teamcode.pedro;
+            import com.bylazar.configurables.annotations.Configurable;
+            @Configurable
+            public class Constants {
+                public static double GAIN = 2.5;
+                public static double getGain() { return GAIN; }
+            }
+            """.trimIndent()
+        )
+        assertTrue(session.deploy(DeployRequestOptions()).ok)
+        teleOpFile.writeText(
+            """
+            package org.firstinspires.ftc.teamcode
+            import com.qualcomm.robotcore.eventloop.opmode.TeleOp
+            import org.firstinspires.ftc.teamcode.pedro.Constants
+            @TeleOp(name = "Test Tele")
+            class TestTele {
+                fun label(): String = "v5-" + Constants.getGain()
+            }
+            """.trimIndent()
+        )
+        val rAfterPanels = session.deploy(DeployRequestOptions())
+        assertTrue(rAfterPanels.ok, rAfterPanels.errorDetails)
+        assertFalse(
+            transport.received.last().manifest.pedroTunerUnchanged,
+            "@Configurable on Pedro-reachable Constants must force Pedro refresh so live dashboard edits stay synchronized",
+        )
+
+        // Remove @Configurable, instead have TestTele mutate Constants.GAIN via PUTSTATIC -> MUST refresh!
+        constantsFile.writeText(
+            """
+            package org.firstinspires.ftc.teamcode.pedro;
+            public class Constants {
+                public static double GAIN = 2.5;
+                public static double getGain() { return GAIN; }
+            }
+            """.trimIndent()
+        )
+        teleOpFile.writeText(
+            """
+            package org.firstinspires.ftc.teamcode
+            import com.qualcomm.robotcore.eventloop.opmode.TeleOp
+            import org.firstinspires.ftc.teamcode.pedro.Constants
+            @TeleOp(name = "Test Tele")
+            class TestTele {
+                fun label(): String { Constants.GAIN = 9.0; return "v6" }
+            }
+            """.trimIndent()
+        )
+        assertTrue(session.deploy(DeployRequestOptions()).ok)
+        teleOpFile.writeText(
+            """
+            package org.firstinspires.ftc.teamcode
+            import com.qualcomm.robotcore.eventloop.opmode.TeleOp
+            import org.firstinspires.ftc.teamcode.pedro.Constants
+            @TeleOp(name = "Test Tele")
+            class TestTele {
+                fun label(): String { Constants.GAIN = 10.0; return "v7" }
+            }
+            """.trimIndent()
+        )
+        val rAfterSharedStaticWrite = session.deploy(DeployRequestOptions())
+        assertTrue(rAfterSharedStaticWrite.ok, rAfterSharedStaticWrite.errorDetails)
+        assertFalse(
+            transport.received.last().manifest.pedroTunerUnchanged,
+            "Non-Pedro class mutating a Pedro-reachable static field must force Pedro refresh",
+        )
     }
 }

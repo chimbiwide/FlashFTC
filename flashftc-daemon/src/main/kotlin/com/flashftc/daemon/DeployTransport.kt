@@ -39,9 +39,10 @@ interface DeployTransport {
         forceReload: Boolean,
         compress: Boolean?,
         autoLaunchRobotController: Boolean,
+        toast: Boolean = true,
     ): TransportDeployOutcome
 
-    fun clear(device: AdbDevice, config: ConnectionConfig): DeployResult
+    fun clear(device: AdbDevice, config: ConnectionConfig, toast: Boolean = true): DeployResult
 
     fun closeAll() {}
 }
@@ -76,6 +77,7 @@ class AdbDeployTransport : DeployTransport {
         forceReload: Boolean,
         compress: Boolean?,
         autoLaunchRobotController: Boolean,
+        toast: Boolean,
     ): TransportDeployOutcome {
         val manager = ConnectionManager(config)
         val client = FlashTransportClient(manager.protocol, config.serverPort, usePersistentPool = true)
@@ -104,6 +106,7 @@ class AdbDeployTransport : DeployTransport {
                     forceStop = forceStop,
                     forceReload = forceReload,
                     compress = compress,
+                    toast = toast,
                 )
             } else {
                 client.deployDirect(
@@ -113,6 +116,7 @@ class AdbDeployTransport : DeployTransport {
                     forceStop = forceStop,
                     forceReload = forceReload,
                     compress = compress,
+                    toast = toast,
                 )
             }
         }
@@ -185,12 +189,12 @@ class AdbDeployTransport : DeployTransport {
         )
     }
 
-    override fun clear(device: AdbDevice, config: ConnectionConfig): DeployResult {
+    override fun clear(device: AdbDevice, config: ConnectionConfig, toast: Boolean): DeployResult {
         val manager = ConnectionManager(config)
         val client = FlashTransportClient(manager.protocol, config.serverPort, usePersistentPool = true)
         runCatching { client.clearStaged(device.serial) }
         return try {
-            client.clear(device.serial)
+            client.clear(device.serial, toast = toast)
         } catch (_: FlashServerUnreachableException) {
             DeployResult(
                 status = DeployStatus.CLEARED,

@@ -32,6 +32,7 @@ data class HubTipState(
     val pinnedClasses: List<String>,
     val pinnedPackages: List<String>,
     val hotReloadPackages: List<String>,
+    val pedroTunerClasses: List<String> = emptyList(),
 )
 
 data class DexPlan(
@@ -46,6 +47,7 @@ data class DexPlan(
     val mergeMs: Long,
     val strategy: String,
     val buildFullDex: () -> ByteArray,
+    val changedClassNames: Set<String> = emptySet(),
 )
 
 /**
@@ -309,6 +311,7 @@ class WarmDexEngine(
                 mergeMs = mergeMs,
                 strategy = if (classesToDex.isEmpty()) "delta-cached" else "delta-${backend.name}",
                 buildFullDex = mergeProvider,
+                changedClassNames = changedSinceHub.mapTo(LinkedHashSet(changedSinceHub.size)) { it.binaryName },
             )
         }
 

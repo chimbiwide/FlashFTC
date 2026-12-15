@@ -362,7 +362,7 @@ class DaemonServer(
                     serverPort = if (options.serverPort > 0) options.serverPort else FlashConstants.DEFAULT_SERVER_PORT,
                 )
                 val device = transport.resolveDevice(connConfig)
-                val result = transport.clear(device, connConfig)
+                val result = transport.clear(device, connConfig, toast = options.toast ?: true)
                 linkedMapOf(
                     "ok" to (result.status != DeployStatus.ERROR),
                     "cmd" to "clear",
@@ -420,6 +420,7 @@ class DaemonServer(
         // treat only explicit `true` as an override so `project-spec.json`'s
         // `forceStopActiveOpMode = true` is preserved by default.
         val forceStopVal = if (req["forceStop"] == true) true else null
+        val toastVal = req["toast"] as? Boolean
         return DeployRequestOptions(
             mode = req.str("mode"),
             serial = req.str("serial"),
@@ -430,6 +431,7 @@ class DaemonServer(
             forceStop = forceStopVal,
             forceReload = req.boolOr("forceReload", false),
             compress = req.str("compress"),
+            toast = toastVal,
         )
     }
 

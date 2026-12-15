@@ -7,6 +7,7 @@ import com.flashftc.protocol.DeployResult
 import com.flashftc.protocol.DeployStatus
 import com.flashftc.protocol.FlashConstants
 import com.flashftc.protocol.FlashManifest
+import com.flashftc.protocol.RuntimeStatus
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
@@ -24,6 +25,7 @@ data class DeployRequestOptions(
     val forceStop: Boolean? = null,
     val forceReload: Boolean = false,
     val compress: String = "",
+    val toast: Boolean? = null,
 )
 
 data class SessionDeployReport(
@@ -55,6 +57,7 @@ data class SessionDeployReport(
     val hubReloadMs: Long = 0L,
     val dashboardRefreshMs: Long = 0L,
     val refreshedDashboards: List<String> = emptyList(),
+    val warnings: List<String> = emptyList(),
     val totalMs: Long = 0L,
     val error: String? = null,
     val errorCode: String? = null,
@@ -91,6 +94,7 @@ data class SessionDeployReport(
         "hubReloadMs" to hubReloadMs,
         "dashboardRefreshMs" to dashboardRefreshMs,
         "refreshedDashboards" to refreshedDashboards,
+        "warnings" to warnings,
         "totalMs" to totalMs,
         "error" to error,
         "errorCode" to errorCode,
@@ -214,6 +218,9 @@ class WarmProjectSession(
     private val sourceToKotlinClasses = LinkedHashMap<String, MutableSet<String>>()
     private val sourceToJavaClasses = LinkedHashMap<String, MutableSet<String>>()
     private val hubTipsBySerial = LinkedHashMap<String, HubTipState>()
+    private val baseApkFingerprintsBySerial = LinkedHashMap<String, String>()
+    private val failedHubDeploySerials = HashSet<String>()
+    private val pedroReachabilityAnalyzer = PedroReachabilityAnalyzer()
 
     private var resolvedKotlinModuleName: String = "flashftc_module"
 
@@ -239,8 +246,12 @@ class WarmProjectSession(
     fun invalidateHubState(serial: String? = null) = lock.withLock {
         if (serial.isNullOrBlank()) {
             hubTipsBySerial.clear()
+            baseApkFingerprintsBySerial.clear()
+            failedHubDeploySerials.clear()
         } else {
             hubTipsBySerial.remove(serial)
+            baseApkFingerprintsBySerial.remove(serial)
+            failedHubDeploySerials.remove(serial)
         }
     }
 
@@ -249,7 +260,14 @@ class WarmProjectSession(
         val config = buildConnectionConfig(options)
         val device = transport.resolveDevice(config)
         hubTipsBySerial.remove(device.serial)
-        val result = transport.clear(device, config)
+        baseApkFingerprintsBySerial.remove(device.serial)
+        val toast = options.toast ?: spec.notifyDriverStation
+        val result = transport.clear(device, config, toast = toast)
+        if (result.status != DeployStatus.ERROR) {
+            failedHubDeploySerials.remove(device.serial)
+        } else {
+            failedHubDeploySerials.add(device.serial)
+        }
         linkedMapOf(
             "ok" to (result.status != DeployStatus.ERROR),
             "cmd" to "clear",
@@ -362,23 +380,34 @@ class WarmProjectSession(
             val pinnedSorted = filterResult.pinnedClassNames.sorted()
             val pinnedPkgsSorted = spec.pinnedPackages.sorted()
             val existingTip = hubTipsBySerial[device.serial]
-
-            // 5. Fast 0-change verified shortcut: if classes & config exactly match active hub tip
-            //    and neither forceFull nor forceReload is requested, verify live hub status (~3-4 ms)
-            //    so we skip DEX & wire transfer completely while still recovering after `flash clear`!
-            if (!options.forceFull && !options.forceReload && existingTip != null &&
+            val lastHubDeployFailed = device.serial in failedHubDeploySerials
+            val classesMatchTip = existingTip != null &&
                 existingTip.classHashes == currentClassHashes &&
                 existingTip.pinnedClasses == pinnedSorted &&
                 existingTip.pinnedPackages == pinnedPkgsSorted &&
                 existingTip.hotReloadPackages == spec.hotReloadPackages
-            ) {
+
+            // 5. Fast 0-change verified shortcut: if classes & config exactly match active hub tip,
+            //    the previous hub deploy succeeded, and neither forceFull nor forceReload is requested,
+            //    verify live hub status (~3-4 ms) so we skip DEX & wire transfer completely while
+            //    still recovering after `flash clear` or clearing any active Driver Station warning!
+            if (!options.forceFull && !options.forceReload && !lastHubDeployFailed && classesMatchTip) {
                 val tCheck = System.nanoTime()
                 val liveStatus = runCatching { transport.getStatus(device, config) }.getOrNull()
                 val checkMs = (System.nanoTime() - tCheck) / 1_000_000L
+                val hasActiveWarning = !liveStatus?.activeWarning.isNullOrBlank()
                 if (liveStatus != null && liveStatus.hotLoaded &&
+                    !hasActiveWarning &&
                     liveStatus.generationId == existingTip.generationId &&
                     liveStatus.sha256 == existingTip.sha256
                 ) {
+                    val driftWarnings = evaluateBaseApkDriftLocked(
+                        device = device,
+                        config = config,
+                        allAnalyzed = allAnalyzed,
+                        pinnedClassNames = filterResult.pinnedClassNames,
+                        liveStatusHint = liveStatus,
+                    )
                     val totalMs = (System.nanoTime() - totalStart) / 1_000_000L
                     val unchangedResult = DeployResult(
                         status = DeployStatus.UNCHANGED,
@@ -416,13 +445,21 @@ class WarmProjectSession(
                         dexMs = 0L,
                         transferMs = checkMs,
                         hubReloadMs = 0L,
+                        warnings = driftWarnings,
                         totalMs = totalMs,
                         deployResult = unchangedResult,
                     )
                 } else {
-                    // Hub was cleared, rebooted, or updated externally -> drop stale tip & send full DEX!
+                    // Hub was cleared, rebooted, updated externally, or has an active DS warning banner ->
+                    // drop stale tip & send full DEX so the hub clears the warning / re-syncs cleanly!
                     hubTipsBySerial.remove(device.serial)
+                    baseApkFingerprintsBySerial.remove(device.serial)
                 }
+            } else if (lastHubDeployFailed && classesMatchTip) {
+                // Previous deploy failed on the hub and local classes match the old tip (e.g. reverted edit):
+                // never silently short-circuit UNCHANGED; re-send a clean full deploy to clear hub error state.
+                hubTipsBySerial.remove(device.serial)
+                baseApkFingerprintsBySerial.remove(device.serial)
             }
 
             // 6. Warm in-process D8 + Delta DEX plan
@@ -472,11 +509,22 @@ class WarmProjectSession(
             }
             var dexMs = (System.nanoTime() - tDex) / 1_000_000L
 
+            val pedroUnchangedForDelta = dexPlan.isDelta &&
+                activeTip != null &&
+                !options.forceFull &&
+                !options.forceReload &&
+                pedroReachabilityAnalyzer.isPedroReachableClosureUnchanged(
+                    filterResult = filterResult,
+                    previousPedroTunerClasses = activeTip.pedroTunerClasses,
+                    changedClassNames = dexPlan.changedClassNames,
+                )
+
             // Build primary manifest (delta or full) and lazy full fallback manifest provider
             fun createManifest(
                 dexBytes: ByteArray,
                 baseTip: HubTipState?,
                 deltaCount: Int,
+                pedroTunerUnchanged: Boolean,
             ): FlashManifest {
                 val nowMs = System.currentTimeMillis()
                 val sha = FlashConstants.sha256Hex(dexBytes)
@@ -504,6 +552,7 @@ class WarmProjectSession(
                     panelsConfigClasses = filterResult.panelsConfigClasses,
                     pedroTunerClasses = filterResult.pedroTunerClasses,
                     ftcDashboardConfigClasses = filterResult.ftcDashboardConfigClasses,
+                    pedroTunerUnchanged = pedroTunerUnchanged,
                 )
             }
 
@@ -511,6 +560,7 @@ class WarmProjectSession(
                 dexBytes = dexPlan.primaryDexBytes,
                 baseTip = if (dexPlan.isDelta) activeTip else null,
                 deltaCount = dexPlan.deltaClassCount,
+                pedroTunerUnchanged = pedroUnchangedForDelta,
             )
 
             var fallbackDexMs = 0L
@@ -518,13 +568,19 @@ class WarmProjectSession(
                 val tFallback = System.nanoTime()
                 val fullBytes = dexPlan.buildFullDex()
                 fallbackDexMs += (System.nanoTime() - tFallback) / 1_000_000L
-                val fullManifest = createManifest(dexBytes = fullBytes, baseTip = null, deltaCount = 0)
+                val fullManifest = createManifest(
+                    dexBytes = fullBytes,
+                    baseTip = null,
+                    deltaCount = 0,
+                    pedroTunerUnchanged = false,
+                )
                 fullManifest to fullBytes
             }
 
             // 7. Send over persistent HTTP/1.1 Keep-Alive ADB tunnel (with auto DELTA_BASE_MISMATCH fallback)
             val compressOpt = parseCompressOption(options.compress.ifBlank { spec.compressPayload })
             val forceStop = options.forceStop ?: spec.forceStopActiveOpMode
+            val toastEnabled = options.toast ?: spec.notifyDriverStation
 
             val tTransfer = System.nanoTime()
             val outcome = try {
@@ -538,8 +594,10 @@ class WarmProjectSession(
                     forceReload = options.forceReload,
                     compress = compressOpt,
                     autoLaunchRobotController = spec.autoLaunchRobotController,
+                    toast = toastEnabled,
                 )
             } catch (e: Exception) {
+                failedHubDeploySerials.add(device.serial)
                 val totalMs = (System.nanoTime() - totalStart) / 1_000_000L
                 return SessionDeployReport(
                     ok = false,
@@ -591,11 +649,16 @@ class WarmProjectSession(
                         pinnedClasses = pinnedSorted,
                         pinnedPackages = pinnedPkgsSorted,
                         hotReloadPackages = spec.hotReloadPackages,
+                        pedroTunerClasses = filterResult.pedroTunerClasses,
                     )
+                    failedHubDeploySerials.remove(device.serial)
                     deployCount++
                 }
                 DeployStatus.UNCHANGED -> {
-                    if (existingTip == null && !res.generationId.isNullOrBlank() && !res.sha256.isNullOrBlank()) {
+                    if (hubTipsBySerial[device.serial] == null &&
+                        !res.generationId.isNullOrBlank() &&
+                        !res.sha256.isNullOrBlank()
+                    ) {
                         hubTipsBySerial[device.serial] = HubTipState(
                             generationId = res.generationId!!,
                             sha256 = res.sha256!!,
@@ -604,20 +667,42 @@ class WarmProjectSession(
                             pinnedClasses = pinnedSorted,
                             pinnedPackages = pinnedPkgsSorted,
                             hotReloadPackages = spec.hotReloadPackages,
+                            pedroTunerClasses = filterResult.pedroTunerClasses,
                         )
                     }
+                    failedHubDeploySerials.remove(device.serial)
                     deployCount++
                 }
-                DeployStatus.QUEUED, DeployStatus.CLEARED, DeployStatus.DELTA_BASE_MISMATCH, DeployStatus.ERROR -> {
-                    // Never chain a delta on top of an unapplied queued, cleared, mismatched, or errored state!
+                DeployStatus.CLEARED -> {
                     hubTipsBySerial.remove(device.serial)
+                    failedHubDeploySerials.remove(device.serial)
+                }
+                DeployStatus.QUEUED -> {
+                    // Never chain a delta on top of an unapplied queued state; keep any prior failed flag until applied.
+                    hubTipsBySerial.remove(device.serial)
+                }
+                DeployStatus.DELTA_BASE_MISMATCH, DeployStatus.ERROR -> {
+                    // Never chain a delta on top of a mismatched or errored state, and prevent silent UNCHANGED skip!
+                    hubTipsBySerial.remove(device.serial)
+                    failedHubDeploySerials.add(device.serial)
                 }
             }
 
+            val ok = res.status != DeployStatus.ERROR && res.status != DeployStatus.DELTA_BASE_MISMATCH
+            val driftWarnings = if (ok && !outcome.stagedOffline) {
+                evaluateBaseApkDriftLocked(
+                    device = device,
+                    config = config,
+                    allAnalyzed = allAnalyzed,
+                    pinnedClassNames = filterResult.pinnedClassNames,
+                    forceRefreshFingerprint = !outcome.usedDelta,
+                )
+            } else {
+                emptyList()
+            }
             val totalMs = (System.nanoTime() - totalStart) / 1_000_000L
             val teleCount = res.opModes.count { it.flavor.equals("TELEOP", ignoreCase = true) }
             val autoCount = res.opModes.count { it.flavor.equals("AUTONOMOUS", ignoreCase = true) }
-            val ok = res.status != DeployStatus.ERROR && res.status != DeployStatus.DELTA_BASE_MISMATCH
 
             return SessionDeployReport(
                 ok = ok,
@@ -656,6 +741,7 @@ class WarmProjectSession(
                 hubReloadMs = hubReloadMs,
                 dashboardRefreshMs = res.dashboardRefreshMs,
                 refreshedDashboards = res.refreshedDashboards,
+                warnings = driftWarnings,
                 totalMs = totalMs,
                 error = if (ok) null else res.message,
                 errorCode = if (ok) null else "DEPLOY_ERROR",
@@ -676,6 +762,54 @@ class WarmProjectSession(
         }
     }
 
+    private fun evaluateBaseApkDriftLocked(
+        device: AdbDevice,
+        config: ConnectionConfig,
+        allAnalyzed: Collection<AnalyzedClass>,
+        pinnedClassNames: Set<String>,
+        liveStatusHint: RuntimeStatus? = null,
+        forceRefreshFingerprint: Boolean = false,
+    ): List<String> {
+        val baselineFile = BaseApkDriftChecker.resolveBaselineFile(spec)
+        val existingBaseline = BaseApkDriftChecker.readBaseline(baselineFile)
+        val snapshot = BaseApkDriftChecker.computeSnapshot(
+            spec = spec,
+            allAnalyzedClasses = allAnalyzed,
+            pinnedClassNames = pinnedClassNames,
+            digest = sha256Digest,
+        )
+
+        val cachedFp = baseApkFingerprintsBySerial[device.serial]
+        val hintFp = liveStatusHint?.baseApkFingerprint?.trim()?.takeIf { it.isNotEmpty() }
+
+        // Zero-RPC fast path: when hub fingerprint is already cached and matches baseline and
+        // no structural hashes changed, skip any extra status round-trip (0 ms latency impact).
+        if (!forceRefreshFingerprint && hintFp == null && cachedFp != null &&
+            existingBaseline != null &&
+            existingBaseline.baseApkFingerprint == cachedFp &&
+            snapshot.matches(existingBaseline)
+        ) {
+            return emptyList()
+        }
+
+        val liveFp = hintFp
+            ?: runCatching { transport.getStatus(device, config)?.baseApkFingerprint?.trim() }
+                .getOrNull()
+                ?.takeIf { it.isNotEmpty() }
+            ?: cachedFp
+
+        if (!liveFp.isNullOrBlank()) {
+            baseApkFingerprintsBySerial[device.serial] = liveFp
+        }
+
+        return BaseApkDriftChecker.evaluateAndSyncBaseline(
+            baselineFile = baselineFile,
+            baseApkFingerprint = liveFp,
+            snapshot = snapshot,
+            existingBaseline = existingBaseline,
+        )
+    }
+
     private fun reloadSpecIfChangedLocked() {
         val mtime = specFile.lastModified()
         val len = specFile.length()
@@ -689,6 +823,7 @@ class WarmProjectSession(
             javaClassMap.clear()
             sourceToKotlinClasses.clear()
             sourceToJavaClasses.clear()
+            pedroReachabilityAnalyzer.clearCache()
         }
     }
 
