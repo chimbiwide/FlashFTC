@@ -1,8 +1,21 @@
 # FlashFTC
 
+Presented by Team 27598
+
 Fast, from-scratch Kotlin hot-loading library for **FIRST Tech Challenge (FTC)** robots (Control Hub & Robot Controller phones), supporting both **wired USB ADB** and **Wi-Fi ADB** connections.
 
 Instead of rebuilding and reinstalling a ~50 MB APK and restarting the Robot Controller (~25–60s + Driver Station reconnect), FlashFTC compiles and dexes *only* your changed `TeamCode` classes and streams them over an ADB tunnel directly into the running Robot Controller, hot-swapping OpModes and updating the Driver Station dropdown in **~1–2 seconds** with **zero app restart**.
+
+## Why another fast loading library
+
+The current best hot-loading library for FTC is [Sloth](https://github.com/Dairy-Foundation/Sloth).
+However, due to how Sloth works, it resulted in our current opmodes not loading in the driver hub during states competition last year, wrecking our chances of competition. 
+Of course no one wants to actually wait 2 minutes for the code to load with standard android loading, so we started to develop our custom solution during the summer time, with zero dependencies on other libraries such as Sinister, faster load time than Sloth and a wide range of improvements over Sloth.
+
+
+After using it internally for about 3 months we can confidently say **FlashFTC** is a faster, safer and better version of Sloth.
+
+We welcome any issues and PRs.
 
 ## Modules
 
