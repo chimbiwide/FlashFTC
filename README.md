@@ -33,17 +33,35 @@ Measured end-to-end (source edit -> live OpMode hot-swap on REV Control Hub v1.0
 | **FlashFTC v0.3 Native `flash` + `flashd` — Pure Java (`Robo-Decode`, 38 `.java`)** | **61 ms** median (**56 ms** best) | **2.1 KB** delta | **~1,443x** |
 | **Unchanged 0-edit deploy (`flash`)** | **12 ms** (`BioBuzz`) / **8.6 ms** (`Shogun`) | 0 B | — |
 | **Native `flash` Keep-Alive ping (`flash bench`)** | **1.8 ms** p50 (cold `devices` 4–5 ms, `status` 8–12 ms) | — | — |
+| **v0.4 All 3 Dashboards Active — Java `@Config`/`@Configurable` delta** | **133 ms** median (**122 ms** min) | **0.9 KB** delta | **~662x** |
+| **v0.4 All 3 Dashboards Active — Kotlin OpMode delta** | **275 ms** median (**268 ms** min) | **7.8 KB** delta | **~320x** |
 
 On-hub reload runs in **14–52 ms** with zero `dex2oat`, 4-core parallel pre-indexed OpMode loading, single-`ClassLoader` multi-DEX delta overlays, and persistent HTTP/1.1 Keep-Alive tunnels.
+
+## FTC Ecosystem Dashboards (Panels, Pedro Pathing & FTC Dashboard)
+
+FlashFTC includes built-in, **zero-hard-dependency** cached-reflection hot-reload adapters for the major FTC tuning and dashboard frameworks—with **no Sinister dependency and no Slothboard fork required**:
+
+| Dashboard | Annotations Hot-Reloaded | Live Refresh Mechanism | Control Hub Adapter Time | Clean `flash clear` Rollback |
+| --- | --- | --- | ---: | --- |
+| **FTC Dashboard** (`com.acmerobotics.dashboard:dashboard` `0.4.17–0.6.0`) | `@Config` (skipping `@Disabled`) | Atomic `withConfigRoot` swap + live `RECEIVE_CONFIG` WebSocket push (`:8000`) + live `SAVE_CONFIG` bound to new `ChildFirstDexClassLoader` | **2 ms** median (`1–3 ms`) | Restores exact base-APK `@Config` categories & values |
+| **Panels** (`com.bylazar:fullpanels:1.0.9+`) | `@Configurable` (skipping `@IgnoreConfigurable`) | Evicts stale classes, preserves live UI-tuned values (3-way merge), pushes `initialConfigurables`/`configurables` live over WS (`:8002`) | **8 ms** median (`7–14 ms`) | Restores exact base-APK configurables & UUIDs |
+| **Pedro Pathing Tuning** (`com.pedropathing:tuning:1.0.1+`) | `@Tuner` | Updates `TunerRegistrar` procedures + `ImageRegistrar` live on HTTP autotuner (`:10158/api/tuners`) with selective active-session abort | **33 ms** median (`27–44 ms`) | Restores exact original base-APK tuner IDs |
+| **Absent Dashboards** | — | Static cached availability check | **0 ms** | No-op |
+
+- **Zero overhead when unused:** Each adapter checks library presence once and caches the result, adding **0 ms** when a dashboard is not installed.
+- **Fault-isolated:** Dashboard refreshes run independently after OpMode swap; an error in any dashboard adapter can never break OpMode hot-loading.
+- **PC-side ASM pre-indexing:** `flashftc-plugin` and `flashd` pre-index `@Configurable`, `@Tuner`, and `@Config` classes in the same single ASM pass (<1 ms), surfacing `dash <ms> [Panels(N), Pedro(N), FtcDashboard(N)]` on deploy and `Dashboards: ...` in `flash status`.
+- **Custom adapters:** Teams can also register their own adapters programmatically via `FlashRuntime.getInstance()?.registerDashboardAdapter(...)`.
 
 ## Modules
 
 | Module | Description |
 | --- | --- |
-| `:flashftc-annotations` | `@Pinned`, `@HotReloadExclude`, `@OnBeforeHotReload`, `@OnAfterHotReload`, zero-dependency wire protocol (including delta overlay manifests & `DELTA_BASE_MISMATCH`), and pure-Kotlin DEX/multi-DEX class reader |
+| `:flashftc-annotations` | `@Pinned`, `@HotReloadExclude`, `@OnBeforeHotReload`, `@OnAfterHotReload`, zero-dependency wire protocol (delta overlay manifests, `DELTA_BASE_MISMATCH`, dashboard pre-index & telemetry), and pure-Kotlin DEX/multi-DEX class reader |
 | `:flashftc-adb` | Pure-Kotlin ADB Smart Socket protocol client (`127.0.0.1:5037`) with persistent HTTP/1.1 Keep-Alive `PersistentFlashSession` + warm session pool, wired USB & Wi-Fi ADB (`192.168.43.1:5555`), USB-to-Wi-Fi `tcpip 5555` bootstrapping, auto-gzip over Wi-Fi, direct `tcp:<port>` tunneling, and ADB `sync:` staged pushes |
-| `:flashftc-runtime` | Android AAR (`minSdk 24`, Android 7.1.2 Control Hub compatible) with single-ClassLoader multi-DEX delta overlay (`ChildFirstDexClassLoader`), 4-core parallel pre-indexed OpMode loading, automatic FTC SDK `@OnCreate`/`@OnCreateEventLoop`/`@OnDestroy` hooks, atomic `RegisteredOpModes` hot-swapping, active-OpMode lifecycle queuing, HTTP/1.1 Keep-Alive loopback server, and delta-stack reboot persistence |
-| `:flashftc-plugin` | Gradle 9.1 Configuration Cache compatible plugin (`id("com.flashftc")`) with `flashExportSpec`, incremental per-class D8 + delta DEX fast-path with automatic `DELTA_BASE_MISMATCH` fallback, ASM `@Pinned` & pre-index scanning, and `flashDeploy` / `flashLoad` / `flashStatus` / `flashConnectWifi` / `flashClear` tasks (supports mixed Kotlin+Java and pure-Java FTC projects) |
+| `:flashftc-runtime` | Android AAR (`minSdk 24`, Android 7.1.2 Control Hub compatible) with single-ClassLoader multi-DEX delta overlay (`ChildFirstDexClassLoader`), 4-core parallel pre-indexed OpMode loading, zero-dependency live adapters for **Panels**, **Pedro Pathing**, and **FTC Dashboard**, automatic FTC SDK `@OnCreate`/`@OnCreateEventLoop`/`@OnDestroy` hooks, atomic `RegisteredOpModes` hot-swapping, active-OpMode lifecycle queuing, HTTP/1.1 Keep-Alive loopback server, and delta-stack reboot persistence |
+| `:flashftc-plugin` | Gradle 9.1 Configuration Cache compatible plugin (`id("com.flashftc")`) with `flashExportSpec`, incremental per-class D8 + delta DEX fast-path with automatic `DELTA_BASE_MISMATCH` fallback, single-pass ASM pre-indexing (`@Pinned`, OpModes, Panels/Pedro/FTC Dashboard), and `flashDeploy` / `flashLoad` / `flashStatus` / `flashConnectWifi` / `flashClear` tasks (supports mixed Kotlin+Java and pure-Java FTC projects) |
 | `:flashftc-daemon` | Warm background JVM compiler & deploy daemon (`flashd`) with in-process `K2JVMCompiler` + `javac` incremental compilation, ASM + Kotlin metadata ABI soundness widening (`const val`, `inline fun`, `static final`, signatures, deletions), warm in-process D8 delta DEX engine, persistent Keep-Alive ADB transport, and Unix domain socket NDJSON IPC |
 | `flashftc-native` | Zero-dependency pure-Rust native `flash` CLI (~597 KB binary, ~0.7 ms cold start) with native ADB Smart Socket client, low-overhead `flash watch`, microsecond `flash bench`, and `flashd` Unix socket client |
 | `:flashftc-cli` | Standalone JVM CLI (`flashftc devices`, `status`, `wifi`, `deploy`, `watch`, `bench`, `clear`, `logs`) |
