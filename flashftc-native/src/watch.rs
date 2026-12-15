@@ -12,8 +12,8 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::daemon::{
-    ensure_project_spec, format_deploy_summary, DaemonClient, DaemonDeployRequest, DaemonError,
-    FtcProject,
+    ensure_project_spec, format_dashboard_telemetry, format_deploy_summary, DaemonClient,
+    DaemonDeployRequest, DaemonError, FtcProject,
 };
 use crate::json::parse_json;
 
@@ -254,8 +254,14 @@ fn trigger_deploy(daemon: &DaemonClient, req: &DaemonDeployRequest, reason: &str
                 );
                 if verbose {
                     if let Some(dr) = &resp.deploy_result {
+                        let dash_extra = format_dashboard_telemetry(
+                            dr.dashboard_refresh_ms,
+                            &dr.refreshed_dashboards,
+                        )
+                        .map(|d| format!(" {d}"))
+                        .unwrap_or_default();
                         println!(
-                            "   hub detail: write={}ms cl={}ms scan={}ms swap={}ms notify={}ms (depth={})",
+                            "   hub detail: write={}ms cl={}ms scan={}ms swap={}ms notify={}ms{dash_extra} (depth={})",
                             dr.dex_write_ms,
                             dr.class_loader_ms,
                             dr.scan_ms,

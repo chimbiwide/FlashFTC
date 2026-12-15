@@ -152,6 +152,8 @@ pub struct DaemonDeployResponse {
     pub dex_ms: i64,
     pub transfer_ms: i64,
     pub hub_reload_ms: i64,
+    pub dashboard_refresh_ms: i64,
+    pub refreshed_dashboards: Vec<String>,
     pub total_ms: i64,
     pub error: Option<String>,
     pub error_code: Option<String>,
@@ -167,6 +169,24 @@ impl DaemonDeployResponse {
         let deploy_result = v
             .get("deployResult")
             .and_then(|dr| DeployResult::from_json_value(dr).ok());
+        let top_dash_ms = v.get_i64("dashboardRefreshMs").unwrap_or(0);
+        let top_dash_list = v.get_string_vec("refreshedDashboards");
+        let dashboard_refresh_ms = if top_dash_ms > 0 {
+            top_dash_ms
+        } else {
+            deploy_result
+                .as_ref()
+                .map(|dr| dr.dashboard_refresh_ms)
+                .unwrap_or(0)
+        };
+        let refreshed_dashboards = if !top_dash_list.is_empty() {
+            top_dash_list
+        } else {
+            deploy_result
+                .as_ref()
+                .map(|dr| dr.refreshed_dashboards.clone())
+                .unwrap_or_default()
+        };
         Ok(Self {
             ok: v.get_bool("ok").unwrap_or(false),
             status: v.get_str("status").unwrap_or("ERROR").to_owned(),
@@ -194,6 +214,8 @@ impl DaemonDeployResponse {
             dex_ms: v.get_i64("dexMs").unwrap_or(0),
             transfer_ms: v.get_i64("transferMs").unwrap_or(0),
             hub_reload_ms: v.get_i64("hubReloadMs").unwrap_or(0),
+            dashboard_refresh_ms,
+            refreshed_dashboards,
             total_ms: v.get_i64("totalMs").unwrap_or(0),
             error: v.get_str("error").map(ToOwned::to_owned),
             error_code: v.get_str("errorCode").map(ToOwned::to_owned),
@@ -911,6 +933,25 @@ pub fn ensure_project_spec(project: &FtcProject, verbose: bool) -> Result<PathBu
     Ok(resolved)
 }
 
+/// Formats dashboard refresh telemetry when any dashboard refreshed, e.g.:
+/// `dash 4ms [Panels(3), Pedro(4), FtcDashboard(2)]`
+pub fn format_dashboard_telemetry(
+    dashboard_refresh_ms: i64,
+    refreshed_dashboards: &[String],
+) -> Option<String> {
+    if refreshed_dashboards.is_empty() && dashboard_refresh_ms <= 0 {
+        return None;
+    }
+    if refreshed_dashboards.is_empty() {
+        Some(format!("dash {dashboard_refresh_ms}ms"))
+    } else {
+        Some(format!(
+            "dash {dashboard_refresh_ms}ms [{}]",
+            refreshed_dashboards.join(", ")
+        ))
+    }
+}
+
 /// Formats the crisp single-line FlashFTC deploy summary:
 /// `⚡ FlashFTC [USB: de55d91bca8a7af5] DELTA APPLIED in 148ms (src 2ms | kotlinc 68ms | d8 12ms | adb 8ms | hub 21ms) — 6.4 KB, 12 OpModes`
 pub fn format_deploy_summary(resp: &DaemonDeployResponse, wall_ms: u64) -> String {
@@ -958,6 +999,9 @@ pub fn format_deploy_summary(resp: &DaemonDeployResponse, wall_ms: u64) -> Strin
     stages.push(format!("d8 {}ms", resp.dex_ms));
     stages.push(format!("adb {}ms", resp.transfer_ms));
     stages.push(format!("hub {}ms", resp.hub_reload_ms));
+    if let Some(dash) = format_dashboard_telemetry(resp.dashboard_refresh_ms, &resp.refreshed_dashboards) {
+        stages.push(dash);
+    }
 
     let kb = (resp.dex_bytes as f64) / 1024.0;
     let op_word = if resp.op_mode_count == 1 {
@@ -1021,6 +1065,8 @@ mod tests {
             dex_ms: 12,
             transfer_ms: 8,
             hub_reload_ms: 21,
+            dashboard_refresh_ms: 0,
+            refreshed_dashboards: vec![],
             total_ms: 148,
             error: None,
             error_code: None,
@@ -1032,6 +1078,38 @@ mod tests {
             line,
             "⚡ FlashFTC [USB: de55d91bca8a7af5] DELTA APPLIED in 148ms (src 2ms | kotlinc 68ms | d8 12ms | adb 8ms | hub 21ms) — 6.4 KB, 12 OpModes"
         );
+
+        let mut with_dash = resp;
+        with_dash.dashboard_refresh_ms = 4;
+        with_dash.refreshed_dashboards = vec![
+            "Panels(3)".into(),
+            "Pedro(4)".into(),
+            "FtcDashboard(2)".into(),
+        ];
+        let dash_line = format_deploy_summary(&with_dash, 150);
+        assert_eq!(
+            dash_line,
+            "⚡ FlashFTC [USB: de55d91bca8a7af5] DELTA APPLIED in 148ms (src 2ms | kotlinc 68ms | d8 12ms | adb 8ms | hub 21ms | dash 4ms [Panels(3), Pedro(4), FtcDashboard(2)]) — 6.4 KB, 12 OpModes"
+        );
+    }
+
+    #[test]
+    fn daemon_deploy_response_parses_dashboard_telemetry_from_top_level_and_nested_deploy_result() {
+        let top_level = parse_json(
+            r#"{"ok":true,"status":"APPLIED","message":"ok","dashboardRefreshMs":5,"refreshedDashboards":["Panels(2)","Pedro(4)"]}"#,
+        )
+        .unwrap();
+        let parsed_top = DaemonDeployResponse::from_json_value(&top_level).unwrap();
+        assert_eq!(parsed_top.dashboard_refresh_ms, 5);
+        assert_eq!(parsed_top.refreshed_dashboards, vec!["Panels(2)", "Pedro(4)"]);
+
+        let nested_only = parse_json(
+            r#"{"ok":true,"status":"APPLIED","message":"ok","deployResult":{"status":"APPLIED","message":"ok","dashboardRefreshMs":3,"refreshedDashboards":["FtcDashboard(1)"]}}"#,
+        )
+        .unwrap();
+        let parsed_nested = DaemonDeployResponse::from_json_value(&nested_only).unwrap();
+        assert_eq!(parsed_nested.dashboard_refresh_ms, 3);
+        assert_eq!(parsed_nested.refreshed_dashboards, vec!["FtcDashboard(1)"]);
     }
 
     #[test]
@@ -1140,6 +1218,8 @@ mod tests {
             dex_ms: 0,
             transfer_ms: 0,
             hub_reload_ms: 0,
+            dashboard_refresh_ms: 0,
+            refreshed_dashboards: vec![],
             total_ms: 3,
             error: None,
             error_code: None,

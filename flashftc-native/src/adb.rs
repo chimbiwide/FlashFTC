@@ -1170,6 +1170,8 @@ impl FlashHttpClient {
             swap_ms: 0,
             notify_ms: 0,
             delta_depth: 0,
+            dashboard_refresh_ms: 0,
+            refreshed_dashboards: vec![],
         }))
     }
 
@@ -1249,6 +1251,8 @@ impl FlashHttpClient {
             swap_ms: 0,
             notify_ms: 0,
             delta_depth: 0,
+            dashboard_refresh_ms: 0,
+            refreshed_dashboards: vec![],
         }))
     }
 
@@ -1880,6 +1884,9 @@ emulator-5554          device product:sdk_gphone64 model:sdk_gphone64 device:emu
             delta_base_sha256: Some("base".into()),
             delta_depth: 1,
             delta_class_count: 1,
+            panels_config_classes: vec![],
+            pedro_tuner_classes: vec![],
+            ftc_dashboard_config_classes: vec![],
         };
         let res = http
             .deploy("hub1", &manifest, b"dex\n035\0PAYLOAD", true, false)

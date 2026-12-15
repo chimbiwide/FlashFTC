@@ -7,8 +7,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::adb::{AdbClient, AdbError, ConnectionConfig, ConnectionMode, FlashHttpClient};
 use crate::daemon::{
-    discover_ftc_project, ensure_project_spec, format_deploy_summary, DaemonClient,
-    DaemonDeployRequest,
+    discover_ftc_project, ensure_project_spec, format_dashboard_telemetry, format_deploy_summary,
+    DaemonClient, DaemonDeployRequest,
 };
 use crate::protocol::{
     sha256_hex, DeployStatus, FlashManifest, DEFAULT_HOT_RELOAD_PACKAGE, PROTOCOL_VERSION,
@@ -735,6 +735,9 @@ fn cmd_status(common: &CommonOptions, full_inspect: bool) -> Result<(), CliError
         status.op_mode_running,
         status.pending_generation_id.as_deref().unwrap_or("none"),
     );
+    if !status.detected_dashboards.is_empty() {
+        println!("Dashboards:   {}", status.detected_dashboards.join(", "));
+    }
     if !status.loaded_op_modes.is_empty() {
         println!("Loaded OpModes ({}):", status.loaded_op_modes.len());
         for op in &status.loaded_op_modes {
@@ -1018,8 +1021,14 @@ fn cmd_deploy(opts: &DeployOptions) -> Result<(), CliError> {
                 println!("   compiled: {}", resp.compiled_files.join(", "));
             }
             if let Some(dr) = &resp.deploy_result {
+                let dash_extra = format_dashboard_telemetry(
+                    dr.dashboard_refresh_ms,
+                    &dr.refreshed_dashboards,
+                )
+                .map(|d| format!(" {d}"))
+                .unwrap_or_default();
                 println!(
-                    "   hub detail: write={}ms cl={}ms scan={}ms swap={}ms notify={}ms (depth={}, wall={}ms)",
+                    "   hub detail: write={}ms cl={}ms scan={}ms swap={}ms notify={}ms{dash_extra} (depth={}, wall={}ms)",
                     dr.dex_write_ms,
                     dr.class_loader_ms,
                     dr.scan_ms,
@@ -1103,6 +1112,9 @@ fn cmd_deploy_raw_dex(opts: &DeployOptions, dex_path: &Path) -> Result<(), CliEr
             delta_base_sha256: None,
             delta_depth: 0,
             delta_class_count: 0,
+            panels_config_classes: vec![],
+            pedro_tuner_classes: vec![],
+            ftc_dashboard_config_classes: vec![],
         }
     };
 
@@ -1121,8 +1133,11 @@ fn cmd_deploy_raw_dex(opts: &DeployOptions, dex_path: &Path) -> Result<(), CliEr
     )?;
     let ms = t0.elapsed().as_millis();
     let kb = (dex_bytes.len() as f64) / 1024.0;
+    let dash_part = format_dashboard_telemetry(res.dashboard_refresh_ms, &res.refreshed_dashboards)
+        .map(|d| format!(" | {d}"))
+        .unwrap_or_default();
     println!(
-        "⚡ FlashFTC [{}] {} in {ms}ms (hub {}ms) — {kb:.1} KB, {} OpModes",
+        "⚡ FlashFTC [{}] {} in {ms}ms (hub {}ms{dash_part}) — {kb:.1} KB, {} OpModes",
         target.display_name(),
         res.status.as_str(),
         res.reload_time_ms,

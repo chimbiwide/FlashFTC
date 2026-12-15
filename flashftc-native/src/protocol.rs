@@ -97,6 +97,9 @@ pub struct FlashManifest {
     pub delta_base_sha256: Option<String>,
     pub delta_depth: i64,
     pub delta_class_count: i64,
+    pub panels_config_classes: Vec<String>,
+    pub pedro_tuner_classes: Vec<String>,
+    pub ftc_dashboard_config_classes: Vec<String>,
 }
 
 impl FlashManifest {
@@ -149,6 +152,18 @@ impl FlashManifest {
             ),
             ("deltaDepth", JsonValue::from(self.delta_depth)),
             ("deltaClassCount", JsonValue::from(self.delta_class_count)),
+            (
+                "panelsConfigClasses",
+                JsonValue::from(self.panels_config_classes.clone()),
+            ),
+            (
+                "pedroTunerClasses",
+                JsonValue::from(self.pedro_tuner_classes.clone()),
+            ),
+            (
+                "ftcDashboardConfigClasses",
+                JsonValue::from(self.ftc_dashboard_config_classes.clone()),
+            ),
         ])
         .to_json_string()
     }
@@ -187,6 +202,9 @@ impl FlashManifest {
                 .map(ToOwned::to_owned),
             delta_depth: v.get_i64("deltaDepth").unwrap_or(0),
             delta_class_count: v.get_i64("deltaClassCount").unwrap_or(0),
+            panels_config_classes: v.get_string_vec("panelsConfigClasses"),
+            pedro_tuner_classes: v.get_string_vec("pedroTunerClasses"),
+            ftc_dashboard_config_classes: v.get_string_vec("ftcDashboardConfigClasses"),
         })
     }
 }
@@ -207,6 +225,8 @@ pub struct DeployResult {
     pub swap_ms: i64,
     pub notify_ms: i64,
     pub delta_depth: i64,
+    pub dashboard_refresh_ms: i64,
+    pub refreshed_dashboards: Vec<String>,
 }
 
 impl DeployResult {
@@ -238,6 +258,8 @@ impl DeployResult {
             swap_ms: v.get_i64("swapMs").unwrap_or(0),
             notify_ms: v.get_i64("notifyMs").unwrap_or(0),
             delta_depth: v.get_i64("deltaDepth").unwrap_or(0),
+            dashboard_refresh_ms: v.get_i64("dashboardRefreshMs").unwrap_or(0),
+            refreshed_dashboards: v.get_string_vec("refreshedDashboards"),
         })
     }
 }
@@ -259,6 +281,7 @@ pub struct RuntimeStatus {
     pub loaded_op_modes: Vec<OpModeInfo>,
     pub last_error: Option<String>,
     pub delta_depth: i64,
+    pub detected_dashboards: Vec<String>,
 }
 
 impl RuntimeStatus {
@@ -287,6 +310,7 @@ impl RuntimeStatus {
             loaded_op_modes,
             last_error: v.get_str("lastError").map(ToOwned::to_owned),
             delta_depth: v.get_i64("deltaDepth").unwrap_or(0),
+            detected_dashboards: v.get_string_vec("detectedDashboards"),
         })
     }
 }
@@ -436,6 +460,9 @@ mod tests {
             delta_base_sha256: Some("base999".into()),
             delta_depth: 1,
             delta_class_count: 2,
+            panels_config_classes: vec!["org.firstinspires.ftc.teamcode.RobotConfig".into()],
+            pedro_tuner_classes: vec!["org.firstinspires.ftc.teamcode.pedro.Tuning".into()],
+            ftc_dashboard_config_classes: vec!["org.firstinspires.ftc.teamcode.DriveConstants".into()],
         };
         let encoded = m.to_json();
         let decoded = FlashManifest::from_json(&encoded).unwrap();
@@ -448,5 +475,29 @@ mod tests {
         let parsed = DeployResult::from_json(raw).unwrap();
         assert_eq!(parsed.status, DeployStatus::DeltaBaseMismatch);
         assert_eq!(parsed.message, "Base mismatch");
+        assert_eq!(parsed.dashboard_refresh_ms, 0);
+        assert!(parsed.refreshed_dashboards.is_empty());
+    }
+
+    #[test]
+    fn deploy_result_and_runtime_status_parse_dashboard_telemetry() {
+        let deploy_json = r#"{"status":"APPLIED","message":"ok","reloadTimeMs":22,"dashboardRefreshMs":4,"refreshedDashboards":["Panels(3)","Pedro(4)","FtcDashboard(2)"]}"#;
+        let dr = DeployResult::from_json(deploy_json).unwrap();
+        assert_eq!(dr.dashboard_refresh_ms, 4);
+        assert_eq!(
+            dr.refreshed_dashboards,
+            vec!["Panels(3)", "Pedro(4)", "FtcDashboard(2)"]
+        );
+
+        let status_json = r#"{"hotLoaded":true,"runtimeVersion":"0.4.0","detectedDashboards":["Panels","Pedro","FtcDashboard"]}"#;
+        let st = RuntimeStatus::from_json(status_json).unwrap();
+        assert_eq!(
+            st.detected_dashboards,
+            vec!["Panels", "Pedro", "FtcDashboard"]
+        );
+
+        // Backward compatibility when dashboard fields are omitted
+        let legacy_status = RuntimeStatus::from_json(r#"{"hotLoaded":false}"#).unwrap();
+        assert!(legacy_status.detected_dashboards.is_empty());
     }
 }
