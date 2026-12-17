@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>FlashFTC Maven Repository</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 760px; margin: 48px auto; padding: 0 20px; background: #0b1120; color: #e2e8f0; line-height: 1.6; }
+    a { color: #22d3ee; }
+    pre { background: #111827; border: 1px solid #1f2937; padding: 14px 16px; border-radius: 8px; overflow-x: auto; }
+    code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  </style>
+</head>
+<body>
+  <h1>FlashFTC Maven Repository</h1>
+  <p>Latest release: <strong>v0.5.0</strong> — <a href="https://github.com/chimbiwide/FlashFTC">GitHub Repository</a></p>
+  <p>Repository URL: <code>https://chimbiwide.github.io/FlashFTC/maven</code></p>
+  <h2>settings.gradle</h2>
+  <pre><code>pluginManagement {
+    repositories {
+        maven { url = "https://chimbiwide.github.io/FlashFTC/maven" }
+        google()
+        mavenCentral()
+        gradlePluginPortal()
+    }
+}</code></pre>
+  <h2>Root build.gradle</h2>
+  <pre><code>plugins {
+    id 'com.flashftc' version '0.5.0' apply false
+}
+
+allprojects {
+    repositories {
+        maven { url = "https://chimbiwide.github.io/FlashFTC/maven" }
+    }
+}</code></pre>
+  <h2>TeamCode/build.gradle</h2>
+  <pre><code>apply plugin: 'com.flashftc'</code></pre>
+</body>
+</html>

@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>com.flashftc</groupId>
+  <artifactId>com.flashftc.gradle.plugin</artifactId>
+  <version>0.5.0</version>
+  <packaging>pom</packaging>
+  <name>FlashFTC Hot-Loading Plugin</name>
+  <description>Sub-second Kotlin and Java hot-loading for FIRST Tech Challenge (FTC) Control Hubs over wired USB and Wi-Fi ADB, with Panels, Pedro Pathing, and FTC Dashboard live reload.</description>
+  <dependencies>
+    <dependency>
+      <groupId>com.flashftc</groupId>
+      <artifactId>flashftc-plugin</artifactId>
+      <version>0.5.0</version>
+    </dependency>
+  </dependencies>
+</project>

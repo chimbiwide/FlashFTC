@@ -1,0 +1,102 @@
+{
+  "formatVersion": "1.1",
+  "component": {
+    "group": "com.flashftc",
+    "module": "flashftc-annotations",
+    "version": "0.5.0",
+    "attributes": {
+      "org.gradle.status": "release"
+    }
+  },
+  "createdBy": {
+    "gradle": {
+      "version": "9.1.0"
+    }
+  },
+  "variants": [
+    {
+      "name": "apiElements",
+      "attributes": {
+        "org.gradle.category": "library",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.jvm.environment": "standard-jvm",
+        "org.gradle.jvm.version": 8,
+        "org.gradle.libraryelements": "jar",
+        "org.gradle.usage": "java-api",
+        "org.jetbrains.kotlin.platform.type": "jvm"
+      },
+      "dependencies": [
+        {
+          "group": "org.jetbrains.kotlin",
+          "module": "kotlin-stdlib",
+          "version": {
+            "requires": "2.4.10"
+          }
+        }
+      ],
+      "files": [
+        {
+          "name": "flashftc-annotations-0.5.0.jar",
+          "url": "flashftc-annotations-0.5.0.jar",
+          "size": 50081,
+          "sha512": "f3f7ee55ce0875b4177f4117e7d136b579a7a34c6631fc8fe433be96f1a08f46382f2b67755ebfc954a210dc00c3ff8be7a9a4423b2816c12b06e68874263738",
+          "sha256": "ec49c989479c9bbcd1467c92b37ffec1be7c14314a261fa7aa5ac91b1c5a0524",
+          "sha1": "a4232815dc4af867badb52d382939098f5699462",
+          "md5": "613df0238ea8bf93848a779ddc69c8e0"
+        }
+      ]
+    },
+    {
+      "name": "runtimeElements",
+      "attributes": {
+        "org.gradle.category": "library",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.jvm.environment": "standard-jvm",
+        "org.gradle.jvm.version": 8,
+        "org.gradle.libraryelements": "jar",
+        "org.gradle.usage": "java-runtime",
+        "org.jetbrains.kotlin.platform.type": "jvm"
+      },
+      "dependencies": [
+        {
+          "group": "org.jetbrains.kotlin",
+          "module": "kotlin-stdlib",
+          "version": {
+            "requires": "2.4.10"
+          }
+        }
+      ],
+      "files": [
+        {
+          "name": "flashftc-annotations-0.5.0.jar",
+          "url": "flashftc-annotations-0.5.0.jar",
+          "size": 50081,
+          "sha512": "f3f7ee55ce0875b4177f4117e7d136b579a7a34c6631fc8fe433be96f1a08f46382f2b67755ebfc954a210dc00c3ff8be7a9a4423b2816c12b06e68874263738",
+          "sha256": "ec49c989479c9bbcd1467c92b37ffec1be7c14314a261fa7aa5ac91b1c5a0524",
+          "sha1": "a4232815dc4af867badb52d382939098f5699462",
+          "md5": "613df0238ea8bf93848a779ddc69c8e0"
+        }
+      ]
+    },
+    {
+      "name": "sourcesElements",
+      "attributes": {
+        "org.gradle.category": "documentation",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.docstype": "sources",
+        "org.gradle.usage": "java-runtime"
+      },
+      "files": [
+        {
+          "name": "flashftc-annotations-0.5.0-sources.jar",
+          "url": "flashftc-annotations-0.5.0-sources.jar",
+          "size": 9865,
+          "sha512": "b83dbeaf84c14e1789329a8ea3f611e7a9331b2aa8985c13ca7d30064c6f082163bcf9e5d60359ac884331dff677edf8744802e77250991e14047c4dcb0be407",
+          "sha256": "cb625ac42ead9d6f03f06b5a023f7a7da22f9f07549ed2460eae42b5d379a661",
+          "sha1": "9deb1ea8024e4f1af756315654d4656fb0f99eb0",
+          "md5": "6f5c70405f76e55e22a59bccd6e3e809"
+        }
+      ]
+    }
+  ]
+}
