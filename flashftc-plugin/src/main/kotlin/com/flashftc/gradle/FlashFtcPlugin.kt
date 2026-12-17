@@ -803,7 +803,8 @@ class FlashFtcPlugin : Plugin<Project> {
         private const val TASK_GROUP = "flashftc"
         private const val FTC_RC_PROJECT_PATH = ":FtcRobotController"
         internal const val STABLE_APP_BUILD_TIME_LITERAL = "\"1970-01-01T00:00:00.000+0000\""
-        internal const val DEFAULT_PLUGIN_VERSION = "0.1.0"
+        internal const val DEFAULT_PLUGIN_GROUP = "com.flashftc"
+        internal const val DEFAULT_PLUGIN_VERSION = "0.5.0"
         internal const val RUNTIME_ARTIFACT_NAME = "flashftc-runtime"
         internal const val DEBUG_IMPLEMENTATION_CONFIG = "debugImplementation"
 
@@ -831,6 +832,21 @@ class FlashFtcPlugin : Plugin<Project> {
             "flashDeploy",
             "flashLoad",
         )
+
+        internal fun resolvePluginGroup(): String {
+            val fromResource = runCatching {
+                FlashFtcPlugin::class.java.classLoader
+                    ?.getResourceAsStream("META-INF/flashftc/plugin.properties")
+                    ?.use { input ->
+                        val props = Properties()
+                        props.load(input)
+                        props.getProperty("group")?.trim()
+                    }
+            }.getOrNull()?.takeIf { it.isNotEmpty() && !it.startsWith("\${") }
+            if (fromResource != null) return fromResource
+
+            return DEFAULT_PLUGIN_GROUP
+        }
 
         internal fun resolvePluginVersion(): String {
             val fromResource = runCatching {

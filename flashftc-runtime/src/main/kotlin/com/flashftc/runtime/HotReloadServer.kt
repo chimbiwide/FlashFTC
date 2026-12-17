@@ -132,6 +132,11 @@ internal class HotReloadServer(
         if (!running.compareAndSet(true, false)) return
         runCatching { serverSocket?.close() }
         serverSocket = null
+        val thread = acceptThread
+        acceptThread = null
+        if (thread != null && thread !== Thread.currentThread()) {
+            runCatching { thread.join(500) }
+        }
         // Close any parked Keep-Alive client sockets immediately so worker threads exit promptly
         for (client in activeClients) {
             runCatching { client.close() }

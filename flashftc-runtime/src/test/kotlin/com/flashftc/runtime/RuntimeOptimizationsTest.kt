@@ -411,29 +411,39 @@ class RuntimeOptimizationsTest {
             override fun inspectRegisteredOpModeJson(opModeName: String?): String = """{"found":false}"""
         }
 
-        // First pick a free port, then verify stop -> start on that exact fixed port succeeds
-        val probe = java.net.ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1"))
-        val fixedPort = probe.localPort
-        probe.close()
-
-        val server = HotReloadServer(
-            port = fixedPort,
+        val errors = mutableListOf<String>()
+        // Bind an ephemeral port directly (no probe.close() TOCTOU race), then restart on that exact port
+        val server1 = HotReloadServer(
+            port = 0,
             handler = fakeHandler,
             logInfo = {},
             logWarn = { _, _ -> },
-            logError = { _, _ -> },
+            logError = { msg, err -> errors.add("$msg: ${err?.message}") },
         )
+        var server2: HotReloadServer? = null
         try {
-            server.start()
+            server1.start()
+            val fixedPort = server1.boundPort
+            assertTrue(fixedPort > 0, "Expected bound ephemeral port, errors=$errors")
             val ping1 = sendRawHttp(fixedPort, "GET /flash/ping HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
             assertEquals(200, ping1.first)
 
-            server.stop()
-            server.start()
+            server1.stop()
+
+            server2 = HotReloadServer(
+                port = fixedPort,
+                handler = fakeHandler,
+                logInfo = {},
+                logWarn = { _, _ -> },
+                logError = { msg, err -> errors.add("$msg: ${err?.message}") },
+            )
+            server2.start()
+            assertTrue(errors.isEmpty(), "Restart on port $fixedPort failed: $errors")
             val ping2 = sendRawHttp(fixedPort, "GET /flash/ping HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
             assertEquals(200, ping2.first)
         } finally {
-            server.stop()
+            server1.stop()
+            server2?.stop()
         }
     }
 

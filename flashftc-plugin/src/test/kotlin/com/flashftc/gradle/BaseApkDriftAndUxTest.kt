@@ -48,10 +48,12 @@ class BaseApkDriftAndUxTest {
 
     @Test
     fun `resolvePluginVersion returns version from resource or default`() {
+        val group = FlashFtcPlugin.resolvePluginGroup()
         val version = FlashFtcPlugin.resolvePluginVersion()
+        assertEquals("com.flashftc", group)
         assertTrue(version.isNotBlank())
         assertFalse(version.contains("\${"))
-        assertEquals("0.1.0", version)
+        assertEquals("0.5.0", version)
     }
 
     @Test
@@ -69,7 +71,7 @@ class BaseApkDriftAndUxTest {
             .build()
         assertEquals(TaskOutcome.SUCCESS, freshRun.task(":TeamCode:printRuntimeDeps")?.outcome)
         assertTrue(
-            freshRun.output.contains("DEBUG_DEPS=[com.flashftc:flashftc-runtime:0.1.0]"),
+            freshRun.output.contains("DEBUG_DEPS=[com.flashftc:flashftc-runtime:0.5.0]"),
             "Expected auto-added debugImplementation, got:\n${freshRun.output}",
         )
         assertTrue(
@@ -86,13 +88,13 @@ class BaseApkDriftAndUxTest {
             .build()
         assertTrue(freshRun2.output.contains("Reusing configuration cache"))
 
-        // 2. Existing repo with `implementation "com.flashftc:flashftc-runtime:0.1.0"` (like Shogun-BioBuzz) -> ZERO duplicate!
+        // 2. Existing repo with `implementation "com.flashftc:flashftc-runtime:0.5.0"` -> ZERO duplicate!
         val existingImplDir = File(rootDir, "existing-impl").apply { mkdirs() }
         writeAndroidSimProject(
             projectDir = existingImplDir,
             extraBuildScript = """
                 dependencies {
-                    add("implementation", "com.flashftc:flashftc-runtime:0.1.0")
+                    add("implementation", "com.flashftc:flashftc-runtime:0.5.0")
                 }
             """.trimIndent(),
         )
@@ -106,17 +108,17 @@ class BaseApkDriftAndUxTest {
             "Must NOT duplicate flashftc-runtime in debugImplementation when implementation already declares it:\n${existingRun.output}",
         )
         assertTrue(
-            existingRun.output.contains("IMPL_DEPS=[com.flashftc:flashftc-runtime:0.1.0]"),
+            existingRun.output.contains("IMPL_DEPS=[com.flashftc:flashftc-runtime:0.5.0]"),
             "Expected existing implementation dep preserved:\n${existingRun.output}",
         )
 
-        // 3. Existing repo with `api "com.flashftc:flashftc-runtime:0.1.0"` -> ZERO duplicate!
+        // 3. Existing repo with `api "com.flashftc:flashftc-runtime:0.5.0"` -> ZERO duplicate!
         val existingApiDir = File(rootDir, "existing-api").apply { mkdirs() }
         writeAndroidSimProject(
             projectDir = existingApiDir,
             extraBuildScript = """
                 dependencies {
-                    add("api", "com.flashftc:flashftc-runtime:0.1.0")
+                    add("api", "com.flashftc:flashftc-runtime:0.5.0")
                 }
             """.trimIndent(),
         )

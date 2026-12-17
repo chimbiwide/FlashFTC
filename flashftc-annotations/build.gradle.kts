@@ -30,6 +30,17 @@ publishing {
     publications {
         create<MavenPublication>("maven") {
             from(components["java"])
+            pom {
+                name.set("FlashFTC Annotations & Protocol")
+                description.set("Hot-reload annotations (@Pinned, @HotReloadExclude, lifecycle hooks), wire protocol, and DEX reader for FlashFTC.")
+                url.set("https://github.com/chimbiwide/FlashFTC")
+                licenses {
+                    license {
+                        name.set("MIT License")
+                        url.set("https://opensource.org/licenses/MIT")
+                    }
+                }
+            }
         }
     }
 }

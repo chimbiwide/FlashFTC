@@ -225,7 +225,7 @@ data class DeployResult(
 
 data class RuntimeStatus(
     val protocolVersion: Int = FlashConstants.PROTOCOL_VERSION,
-    val runtimeVersion: String = "0.1.0",
+    val runtimeVersion: String = "0.5.0",
     val hotLoaded: Boolean,
     val generationId: String? = null,
     val sha256: String? = null,
@@ -273,7 +273,7 @@ data class RuntimeStatus(
                 .map { OpModeInfo.fromMap(it) }
             return RuntimeStatus(
                 protocolVersion = map.intOrDefault("protocolVersion", FlashConstants.PROTOCOL_VERSION),
-                runtimeVersion = map.stringOrDefault("runtimeVersion", "0.1.0"),
+                runtimeVersion = map.stringOrDefault("runtimeVersion", "0.5.0"),
                 hotLoaded = map.booleanOrDefault("hotLoaded", false),
                 generationId = map["generationId"] as? String,
                 sha256 = map["sha256"] as? String,

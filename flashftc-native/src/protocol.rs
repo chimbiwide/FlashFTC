@@ -297,7 +297,7 @@ impl RuntimeStatus {
             .unwrap_or_default();
         Ok(Self {
             protocol_version: v.get_i64("protocolVersion").unwrap_or(PROTOCOL_VERSION),
-            runtime_version: v.get_str("runtimeVersion").unwrap_or("0.1.0").to_owned(),
+            runtime_version: v.get_str("runtimeVersion").unwrap_or("0.5.0").to_owned(),
             hot_loaded: v.get_bool("hotLoaded").unwrap_or(false),
             generation_id: v.get_str("generationId").map(ToOwned::to_owned),
             sha256: v.get_str("sha256").map(ToOwned::to_owned),

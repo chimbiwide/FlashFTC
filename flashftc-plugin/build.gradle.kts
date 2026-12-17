@@ -33,16 +33,21 @@ gradlePlugin {
             id = "com.flashftc"
             implementationClass = "com.flashftc.gradle.FlashFtcPlugin"
             displayName = "FlashFTC Hot-Loading Plugin"
-            description = "Fast Kotlin/Java hot-loading for FTC Control Hubs over wired USB and Wi-Fi ADB"
+            description = "Sub-second Kotlin and Java hot-loading for FIRST Tech Challenge (FTC) Control Hubs over wired USB and Wi-Fi ADB, with Panels, Pedro Pathing, and FTC Dashboard live reload."
         }
     }
 }
 
 tasks.named<ProcessResources>("processResources") {
+    val pluginGroup = project.group.toString()
     val pluginVersion = project.version.toString()
+    inputs.property("pluginGroup", pluginGroup)
     inputs.property("pluginVersion", pluginVersion)
     filesMatching("META-INF/flashftc/plugin.properties") {
-        expand("version" to pluginVersion)
+        expand(
+            "group" to pluginGroup,
+            "version" to pluginVersion,
+        )
     }
 }
 

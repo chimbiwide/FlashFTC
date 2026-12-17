@@ -75,26 +75,16 @@ FlashFTC includes built-in, **zero-hard-dependency** cached-reflection hot-reloa
 
 ## Quick Start (FTC Project Integration)
 
-### 1. Clone, publish locally, and build `flashd` + native `flash`
+### 1. Add the FlashFTC Maven repository and apply the plugin
 
-```bash
-git clone https://github.com/chimbiwide/FlashFTC.git
-cd FlashFTC
+FlashFTC is hosted directly at `https://chimbiwide.github.io/FlashFTC/maven` (just like Panels and Pedro Pathing). Applying the plugin **automatically adds** `debugImplementation 'com.flashftc:flashftc-runtime:0.5.0'` for you, so the runtime is present in your debug (practice) APK and **never included in competition `release` APKs**.
 
-# Publish FlashFTC runtime & Gradle plugin to mavenLocal and install the warm flashd daemon:
-./gradlew publishToMavenLocal :flashftc-daemon:installDist
-
-# Recommended (for ~60–300 ms deploys): build the zero-dependency Rust native `flash` CLI:
-cargo build --release --manifest-path flashftc-native/Cargo.toml
-# Binary: flashftc-native/target/release/flash  (put it on your PATH, see the guide below)
-```
-
-In your FTC project's `settings.gradle`:
+**In `settings.gradle`:**
 
 ```groovy
 pluginManagement {
     repositories {
-        mavenLocal()
+        maven { url = "https://chimbiwide.github.io/FlashFTC/maven" }
         google()
         mavenCentral()
         gradlePluginPortal()
@@ -102,25 +92,31 @@ pluginManagement {
 }
 ```
 
-Ensure `mavenLocal()` is also listed under `allprojects { repositories { ... } }` in your root `build.gradle` (or include FlashFTC directly as a Gradle composite build via `includeBuild(...)`).
-
-### 2. Apply the plugin in `TeamCode/build.gradle` (1-line install)
-
-Applying the plugin is the only required change. The plugin **automatically adds** `debugImplementation 'com.flashftc:flashftc-runtime:<plugin version>'` for you, so the runtime is present in your debug (practice) APK and **never included in competition `release` APKs**.
+**In root `build.gradle`:**
 
 ```groovy
 plugins {
-    id 'com.android.application'
-    id 'org.jetbrains.kotlin.android' // omit for pure-Java TeamCode projects
-    id 'com.flashftc' version '0.1.0' // <- the 1 line
+    // ... your existing Android / Kotlin plugins ...
+    id 'com.flashftc' version '0.5.0' apply false
+}
+
+allprojects {
+    repositories {
+        maven { url = "https://chimbiwide.github.io/FlashFTC/maven" }
+        // ... your existing repositories ...
+    }
 }
 ```
 
-The stock FTC SDK `TeamCode/build.gradle` uses `apply plugin:` lines instead of a `plugins {}` block. In that case add `id 'com.flashftc' version '0.1.0' apply false` to the `plugins {}` block of the **root** `build.gradle`, then add one line to `TeamCode/build.gradle`:
+**In `TeamCode/build.gradle` (1 line):**
 
 ```groovy
+apply plugin: 'com.android.application'
+// apply plugin: 'org.jetbrains.kotlin.android' // omit for pure-Java TeamCode projects
 apply plugin: 'com.flashftc'
 ```
+
+*(If your `TeamCode/build.gradle` uses a `plugins {}` block instead of `apply plugin:`, write `id 'com.flashftc' version '0.5.0'` directly there.)*
 
 Optional configuration (all values below are defaults or examples):
 
@@ -139,6 +135,42 @@ flashFtc {
 
 - Projects that already declare `implementation 'com.flashftc:flashftc-runtime:...'` (or `debugImplementation` / `api`) keep working unchanged: the plugin detects the existing declaration and does **not** add a duplicate.
 - To opt out of the auto-injection, set `autoAddRuntime = false` and add the dependency yourself.
+
+### 2. Optional: Install the Prebuilt Native `flash` CLI + `flashd` (~60–240 ms deploys, zero Rust required)
+
+If you want only Gradle / Android Studio hot-loading (~657 ms), skip straight to Step 3. To unlock ~60–240 ms deploys, `flash watch`, and 88 ms `flash doctor` diagnostics without installing Rust:
+
+Linux / macOS:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/chimbiwide/FlashFTC/main/scripts/install.sh | sh
+```
+
+Windows (PowerShell):
+
+```powershell
+irm https://raw.githubusercontent.com/chimbiwide/FlashFTC/main/scripts/install.ps1 | iex
+```
+
+Or download a self-contained platform archive (`linux-x86_64`, `linux-aarch64`, `macos-arm64`, `macos-x86_64`, `windows-x86_64`) from [GitHub Releases](https://github.com/chimbiwide/FlashFTC/releases).
+
+<details>
+<summary>Building from source / local development (<code>mavenLocal()</code>)</summary>
+
+```bash
+git clone https://github.com/chimbiwide/FlashFTC.git
+cd FlashFTC
+
+# Publish plugin & runtime to mavenLocal and install the warm flashd daemon:
+./gradlew publishToMavenLocal :flashftc-daemon:installDist
+
+# Optional: build the zero-dependency Rust native `flash` CLI locally:
+cargo build --release --manifest-path flashftc-native/Cargo.toml
+```
+
+Then add `mavenLocal()` to `pluginManagement { repositories { ... } }` in your FTC project's `settings.gradle` and to `allprojects { repositories { ... } }` in your root `build.gradle`. For maintainer release instructions, see [PUBLISHING.md](PUBLISHING.md).
+
+</details>
 
 ### 3. Install ONE baseline APK
 

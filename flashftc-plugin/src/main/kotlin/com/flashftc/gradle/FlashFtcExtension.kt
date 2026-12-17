@@ -120,10 +120,11 @@ abstract class FlashFtcExtension @Inject constructor(objects: ObjectFactory) {
 
     /**
      * Maven coordinate injected into `debugImplementation` when [autoAddRuntime] is `true`.
-     * Defaults to `"com.flashftc:flashftc-runtime:<pluginVersion>"`.
+     * Defaults to `"<pluginGroup>:flashftc-runtime:<pluginVersion>"`
+     * (e.g. `"com.flashftc:flashftc-runtime:0.5.0"`).
      */
     val runtimeCoordinate: Property<String> = objects.property(String::class.java)
-        .convention("com.flashftc:flashftc-runtime:${FlashFtcPlugin.resolvePluginVersion()}")
+        .convention("${FlashFtcPlugin.resolvePluginGroup()}:flashftc-runtime:${FlashFtcPlugin.resolvePluginVersion()}")
 
     /**
      * Controls whether the Robot Controller sends a live non-blocking toast notification to the

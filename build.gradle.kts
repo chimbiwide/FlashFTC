@@ -6,5 +6,20 @@ plugins {
 
 allprojects {
     group = "com.flashftc"
-    version = "0.1.0"
+    version = findProperty("flashftc.version")?.toString() ?: "0.5.0"
+}
+
+val localMavenRepoDir = layout.buildDirectory.dir("maven-repo")
+
+subprojects {
+    pluginManager.withPlugin("maven-publish") {
+        extensions.configure<PublishingExtension> {
+            repositories {
+                maven {
+                    name = "LocalRepo"
+                    url = uri(localMavenRepoDir)
+                }
+            }
+        }
+    }
 }

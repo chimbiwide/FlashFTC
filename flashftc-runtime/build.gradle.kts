@@ -55,6 +55,17 @@ afterEvaluate {
         publications {
             create<MavenPublication>("release") {
                 from(components["release"])
+                pom {
+                    name.set("FlashFTC Android Runtime")
+                    description.set("Zero-dependency FTC Robot Controller hot-loading runtime with multi-DEX delta overlays, Driver Hub feedback, and Panels/Pedro/FTC Dashboard live adapters.")
+                    url.set("https://github.com/chimbiwide/FlashFTC")
+                    licenses {
+                        license {
+                            name.set("MIT License")
+                            url.set("https://opensource.org/licenses/MIT")
+                        }
+                    }
+                }
             }
         }
     }

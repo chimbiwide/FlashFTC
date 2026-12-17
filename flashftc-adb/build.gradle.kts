@@ -32,6 +32,17 @@ publishing {
     publications {
         create<MavenPublication>("maven") {
             from(components["java"])
+            pom {
+                name.set("FlashFTC ADB Client")
+                description.set("Pure-Kotlin ADB Smart Socket client with HTTP/1.1 Keep-Alive tunneling for wired USB and Wi-Fi FTC Control Hub hot-loading.")
+                url.set("https://github.com/chimbiwide/FlashFTC")
+                licenses {
+                    license {
+                        name.set("MIT License")
+                        url.set("https://opensource.org/licenses/MIT")
+                    }
+                }
+            }
         }
     }
 }

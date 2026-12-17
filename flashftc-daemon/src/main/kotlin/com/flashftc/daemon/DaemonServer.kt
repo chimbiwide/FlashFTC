@@ -45,7 +45,7 @@ data class DaemonConfig(
 ) {
     companion object {
         const val DEFAULT_IDLE_TIMEOUT_MS: Long = 30L * 60L * 1_000L // 30 minutes
-        const val DAEMON_VERSION: String = "0.1.0"
+        const val DAEMON_VERSION: String = "0.5.0"
         const val IPC_PROTOCOL_VERSION: Int = 1
 
         fun defaultHomeDir(): File {
